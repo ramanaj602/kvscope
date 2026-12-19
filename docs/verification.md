@@ -47,7 +47,8 @@ CI gates on both columns: `scripts/mutation-check.sh loom` and
 passes, then fail if any of their mutants survives.
 
 The misses are a Loom false negative, not evidence the fences are
-unnecessary. Minimal reproduction: a writer that *loads* an atomic before a
+unnecessary (reported upstream as
+[tokio-rs/loom#447](https://github.com/tokio-rs/loom/issues/447)). Minimal reproduction: a writer that *loads* an atomic before a
 CAS on it hides a stale read that the C11 model allows and that Loom
 otherwise finds.
 

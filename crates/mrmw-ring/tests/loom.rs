@@ -18,6 +18,9 @@
 //!   `pos`, it sees the bytes written for `pos` (release/acquire pairing).
 //! * `slot_position_only_moves_forward` -- a lapped (older) writer can never
 //!   overwrite a newer entry; the CAS claim enforces this.
+//!
+//! Loom can't see fence/ordering bugs in this code (tokio-rs/loom#447), so
+//! those are covered by Miri instead; see docs/verification.md.
 #![cfg(loom)]
 
 use loom::sync::Arc;
