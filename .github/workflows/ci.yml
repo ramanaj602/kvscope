@@ -77,7 +77,7 @@ jobs:
         run: scripts/mutation-check.sh loom
 
   miri-mutants:
-    name: Miri mutation report (ordering bugs)
+    name: Miri mutation check (ordering bugs)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -85,6 +85,5 @@ jobs:
         with:
           components: miri
       - run: cargo miri setup
-      # Report-only until we know which ordering mutants Miri's weak-memory
-      # emulation can see; then this becomes a gate. See docs/verification.md.
-      - run: scripts/mutation-check.sh miri --report
+      # Loom can't see these (docs/verification.md), so Miri must.
+      - run: scripts/mutation-check.sh miri

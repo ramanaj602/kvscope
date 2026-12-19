@@ -42,12 +42,28 @@ esac
 
 restore() { git checkout -q -- "$LIB"; }
 trap restore EXIT
+
+# Baseline: the unmutated code must pass, or every "caught" below would be
+# meaningless (a broken command fails for every mutant too).
+if ! out=$(check 2>&1); then
+  echo "ERROR: checker fails on the unmutated code:" >&2
+  echo "$out" | tail -20 >&2
+  exit 2
+fi
+echo "baseline passes"
+
 missed=0
 for m in "${mutants[@]}"; do
   name=${m%%|*}; sub=${m#*|}
   perl -0pi -e "$sub" "$LIB"
   if git diff --quiet -- "$LIB"; then echo "ERROR: mutant $name did not apply" >&2; exit 2; fi
-  if check >/dev/null 2>&1; then echo "MISSED  $name"; missed=$((missed+1)); else echo "caught  $name"; fi
+  if out=$(check 2>&1); then
+    echo "MISSED  $name"; missed=$((missed+1))
+  else
+    # Show the line that explains the failure (assertion, UB or race report).
+    why=$(echo "$out" | grep -m1 -E "panicked|Undefined Behavior|data race|assertion|torn" || true)
+    echo "caught  $name  -- ${why:-see full output}"
+  fi
   restore
 done
 if [[ $report == --report ]]; then exit 0; fi
