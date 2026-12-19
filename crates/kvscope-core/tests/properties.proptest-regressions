@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8820b4ae4b1bd6a26525328cca588a282451b2a463a4c7f5f85df5ac884612ff # shrinks to events = [BlockStored { t_us: 0, replica: 1, blocks: [0] }, BlockRemoved { t_us: 0, replica: 1, blocks: [0] }, ToolStart { t_us: 0, session: 2 }, Request { t_us: 0, session: 2, replica: 0, blocks: [0], block_size: 4, tail_tokens: 0 }]
+cc d658b9393cf6c48d451210c378f3b0717b1a2026deecf5c97145ffc9422a9589 # shrinks to events = [BlockStored { t_us: 0, replica: 0, blocks: [2] }, BlockRemoved { t_us: 0, replica: 0, blocks: [2] }, ToolStart { t_us: 0, session: 1 }, BlockRemoved { t_us: 0, replica: 0, blocks: [2] }, Request { t_us: 0, session: 1, replica: 0, blocks: [2], block_size: 4, tail_tokens: 0 }]

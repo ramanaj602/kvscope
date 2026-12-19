@@ -30,13 +30,14 @@ happened during that session's pause.
 ```
 crates/mrmw-ring/   Lock-free multi-reader/multi-writer ring in shared memory
                     (the event log kvscope's components share)
+crates/kvscope-core/  Trace format (JSON Lines) and the cause classifier;
+                    safe Rust, checked against a naive reference by property tests
 .github/workflows/  CI: fmt, clippy, tests on x86 Linux + ARM macOS, MSRV, Miri, Loom
 docs/verification.md  How the ring is checked (Miri, Loom, mutation testing)
 scripts/            mutation-check.sh
 ```
 
-Coming next: `crates/kvscope-core` (event model + classifier),
-`crates/kvscope` (CLI: record, analyze, report), `proofs/` (Lean 4),
+Coming next: `crates/kvscope` (CLI: record, analyze, report), `proofs/` (Lean 4),
 `harness/` (vLLM launcher + agent driver), `docs/`.
 
 ## Build

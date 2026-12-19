@@ -1,0 +1,18 @@
+[package]
+name = "kvscope-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Event model and cause classifier for recomputed prefill tokens (cold, tool pause, capacity, wrong replica)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true
