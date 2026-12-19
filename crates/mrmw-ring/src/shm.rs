@@ -73,7 +73,9 @@ impl<T: Plain, const N: usize> SharedRing<T, N> {
             let fd = libc::shm_open(
                 cname.as_ptr(),
                 libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-                0o600 as libc::mode_t,
+                // c_uint, not mode_t: on macOS shm_open is variadic and mode_t is
+                // u16, which C promotes to unsigned int. On Linux mode_t is u32.
+                0o600 as libc::c_uint,
             );
             if fd < 0 {
                 return Err(io::Error::last_os_error());
