@@ -7,8 +7,8 @@
 //! as readers (like fork+exec), then pushes TOTAL entries. Each reader
 //! follows the write cursor and checks every entry it reads for tearing.
 
-use mrmw_kvcache::shm::SharedRing;
-use mrmw_kvcache::{ReadError, RingBuffer};
+use mrmw_ring::shm::SharedRing;
+use mrmw_ring::{Plain, ReadError, RingBuffer};
 use std::process::{Child, Command, ExitCode};
 use std::time::{Duration, Instant};
 
@@ -21,15 +21,24 @@ struct KvEntry {
     check: u64,
 }
 
+// SAFETY: repr(C), eight u64 fields, no padding.
+unsafe impl Plain for KvEntry {}
+
 impl KvEntry {
     fn new(key: u64) -> KvEntry {
         let mut words: [u64; 6] = [0; 6];
         let mut i: usize = 0;
         while i < 6 {
-            words[i] = key.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(i as u32 * 7);
+            words[i] = key
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .rotate_left(i as u32 * 7);
             i += 1;
         }
-        KvEntry { key, words, check: !key }
+        KvEntry {
+            key,
+            words,
+            check: !key,
+        }
     }
 }
 

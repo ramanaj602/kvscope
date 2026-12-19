@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features
+      - run: cargo clippy --workspace --all-targets --no-default-features
+
+  test:
+    name: test (${{ matrix.os }})
+    # x86 Linux plus ARM macOS: ARM's weaker memory model exposes ordering
+    # bugs that x86 hides, so the stress tests must pass on both.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --release
+      - run: cargo test --workspace
+      - name: Stress test, 20 repetitions
+        run: for i in $(seq 20); do cargo test --release -q -p mrmw-ring --test stress; done
+      - name: Multi-process shared-memory demo
+        run: cargo run --release -p mrmw-ring --example shm_demo
+
+  msrv:
+    name: minimum supported Rust (1.80)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.80
+      - run: cargo build --workspace --all-features
+
+  miri:
+    name: Miri (formal data-race and UB check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      # Pure-Rust build (no libc/mmap); heap-backed rings, same code paths.
+      - run: cargo miri test -p mrmw-ring --no-default-features --lib
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+
+  loom:
+    name: Loom (exhaustive interleavings) + mutation check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Loom model checking
+        run: cargo test -p mrmw-ring --no-default-features --release --test loom
+        env:
+          RUSTFLAGS: --cfg loom -D warnings
+      - name: Mutation check (claim-protocol bugs must be caught)
+        run: scripts/mutation-check.sh loom
+
+  miri-mutants:
+    name: Miri mutation check (ordering bugs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri setup
+      # Loom can't see these (docs/verification.md), so Miri must.
+      - run: scripts/mutation-check.sh miri

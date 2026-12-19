@@ -1,0 +1,284 @@
+//! The streaming classifier.
+
+use crate::event::{BlockHash, Event, ReplicaId, SessionId, TraceError};
+use crate::Cause;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+
+/// What happened to one prefill request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestReport {
+    /// Index of the request in the event stream.
+    pub index: usize,
+    pub t_us: u64,
+    pub session: SessionId,
+    pub replica: ReplicaId,
+    /// Tokens served from the prefix cache.
+    pub hit_tokens: u64,
+    /// Computed tokens per cause, indexed by [`Cause::index`].
+    pub computed: [u64; 4],
+}
+
+impl RequestReport {
+    /// All prompt tokens in the request.
+    pub fn total_tokens(&self) -> u64 {
+        self.hit_tokens + self.computed_tokens()
+    }
+
+    /// Tokens that had to be computed, over all causes.
+    pub fn computed_tokens(&self) -> u64 {
+        self.computed.iter().sum()
+    }
+
+    /// Computed tokens with one cause.
+    pub fn computed_for(&self, c: Cause) -> u64 {
+        self.computed[c.index()]
+    }
+}
+
+/// Totals over many requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Summary {
+    pub requests: u64,
+    pub hit_tokens: u64,
+    pub computed: [u64; 4],
+}
+
+impl Summary {
+    pub fn add(&mut self, r: &RequestReport) {
+        self.requests += 1;
+        self.hit_tokens += r.hit_tokens;
+        for (s, c) in self.computed.iter_mut().zip(r.computed) {
+            *s += c;
+        }
+    }
+
+    pub fn computed_tokens(&self) -> u64 {
+        self.computed.iter().sum()
+    }
+}
+
+/// Applies events in order and classifies each request (rules in
+/// [`Cause`]).
+///
+/// Engine events are applied leniently, since engines can report a block
+/// twice or remove one they no longer hold: storing a block already held is
+/// a no-op, and removing one not held is a no-op (and is not an eviction).
+/// Harness events are strict: tool calls may not nest per session, and
+/// every `ToolEnd` needs a `ToolStart`.
+///
+/// Cost: O(1) expected per block per event, plus O(log p) per computed
+/// block for a session with `p` past pauses.
+#[derive(Debug, Default)]
+pub struct Classifier {
+    index: usize,
+    last_t: u64,
+    /// Blocks held by each replica.
+    held: HashMap<ReplicaId, HashSet<BlockHash>>,
+    /// How many replicas hold each block (absent = 0).
+    holders: HashMap<BlockHash, u32>,
+    /// Blocks ever stored on any replica.
+    ever_stored: HashSet<BlockHash>,
+    /// Event index of each block's most recent removal from any replica.
+    last_removed: HashMap<BlockHash, usize>,
+    /// Each session's pauses as [start, end) event-index intervals, in order.
+    pauses: HashMap<SessionId, Vec<(usize, Option<usize>)>>,
+}
+
+impl Classifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Apply one event. Returns a report if it was a request.
+    pub fn observe(&mut self, e: &Event) -> Result<Option<RequestReport>, TraceError> {
+        let index = self.index;
+        let t = e.t_us();
+        if index > 0 && t < self.last_t {
+            return Err(TraceError::OutOfOrder {
+                index,
+                t_us: t,
+                prev_t_us: self.last_t,
+            });
+        }
+        // Validate before mutating, so an error leaves the state unchanged.
+        match e {
+            Event::ToolStart { session, .. } if self.in_pause(*session) => {
+                return Err(TraceError::NestedToolStart {
+                    index,
+                    session: *session,
+                });
+            }
+            Event::ToolEnd { session, .. } if !self.in_pause(*session) => {
+                return Err(TraceError::UnmatchedToolEnd {
+                    index,
+                    session: *session,
+                });
+            }
+            Event::Request {
+                block_size,
+                tail_tokens,
+                ..
+            } if *block_size == 0 || tail_tokens >= block_size => {
+                return Err(TraceError::BadRequestShape { index });
+            }
+            _ => {}
+        }
+        self.index += 1;
+        self.last_t = t;
+
+        let report = match e {
+            Event::BlockStored {
+                replica, blocks, ..
+            } => {
+                for &b in blocks {
+                    self.store(*replica, b);
+                }
+                None
+            }
+            Event::BlockRemoved {
+                replica, blocks, ..
+            } => {
+                for &b in blocks {
+                    self.remove(*replica, b, index);
+                }
+                None
+            }
+            Event::AllBlocksCleared { replica, .. } => {
+                let all: Vec<BlockHash> = self
+                    .held
+                    .get(replica)
+                    .map(|s| s.iter().copied().collect())
+                    .unwrap_or_default();
+                for b in all {
+                    self.remove(*replica, b, index);
+                }
+                None
+            }
+            Event::ToolStart { session, .. } => {
+                self.pauses.entry(*session).or_default().push((index, None));
+                None
+            }
+            Event::ToolEnd { session, .. } => {
+                if let Some(last) = self.pauses.get_mut(session).and_then(|v| v.last_mut()) {
+                    last.1 = Some(index);
+                }
+                None
+            }
+            Event::Request {
+                session,
+                replica,
+                blocks,
+                block_size,
+                tail_tokens,
+                ..
+            } => Some(self.classify(
+                index,
+                t,
+                *session,
+                *replica,
+                blocks,
+                *block_size,
+                *tail_tokens,
+            )),
+        };
+        Ok(report)
+    }
+
+    fn in_pause(&self, s: SessionId) -> bool {
+        matches!(self.pauses.get(&s).and_then(|v| v.last()), Some((_, None)))
+    }
+
+    fn store(&mut self, r: ReplicaId, b: BlockHash) {
+        if self.held.entry(r).or_default().insert(b) {
+            *self.holders.entry(b).or_insert(0) += 1;
+        }
+        self.ever_stored.insert(b);
+    }
+
+    fn remove(&mut self, r: ReplicaId, b: BlockHash, at: usize) {
+        let removed = self.held.get_mut(&r).is_some_and(|s| s.remove(&b));
+        if removed {
+            match self.holders.get_mut(&b) {
+                Some(n) if *n > 1 => *n -= 1,
+                _ => {
+                    self.holders.remove(&b);
+                }
+            }
+            self.last_removed.insert(b, at);
+        }
+    }
+
+    fn held_by(&self, r: ReplicaId, b: BlockHash) -> bool {
+        self.held.get(&r).is_some_and(|s| s.contains(&b))
+    }
+
+    /// Was `s` in a tool call when event `e` was applied? A call covers the
+    /// events after its `ToolStart` and before its `ToolEnd` (or all later
+    /// events if it hasn't ended). Positions, not timestamps, decide, so
+    /// equal timestamps are ordered by the stream.
+    fn paused_at(&self, s: SessionId, e: usize) -> bool {
+        let Some(ps) = self.pauses.get(&s) else {
+            return false;
+        };
+        // Last pause starting at or before `e`. Pauses don't overlap, so
+        // it is the only candidate.
+        let i = ps.partition_point(|&(start, _)| start < e);
+        i > 0 && ps[i - 1].1.map_or(true, |end| e < end)
+    }
+
+    /// Cause for one block that is not usable from `r`'s cache.
+    fn miss_cause(&self, s: SessionId, r: ReplicaId, b: BlockHash) -> Cause {
+        if !self.ever_stored.contains(&b) {
+            Cause::Cold
+        } else if self.holders.get(&b).is_some_and(|&n| n > 0) {
+            debug_assert!(!self.held_by(r, b));
+            Cause::WrongReplica
+        } else {
+            match self.last_removed.get(&b) {
+                Some(&e) if self.paused_at(s, e) => Cause::ToolPause,
+                _ => Cause::Capacity,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn classify(
+        &self,
+        index: usize,
+        t: u64,
+        session: SessionId,
+        replica: ReplicaId,
+        blocks: &[BlockHash],
+        block_size: u32,
+        tail_tokens: u32,
+    ) -> RequestReport {
+        let bs = u64::from(block_size);
+        let mut computed = [0u64; 4];
+        // Cached prefix length, then the first miss's cause carries over.
+        let hits = blocks
+            .iter()
+            .take_while(|&&b| self.held_by(replica, b))
+            .count();
+        let mut prefix_cause: Option<Cause> = None;
+        for &b in &blocks[hits..] {
+            let c = if self.held_by(replica, b) {
+                // Cached, but after a miss: unusable. Inherit the first cause.
+                prefix_cause.expect("a miss precedes any block after the hit prefix")
+            } else {
+                self.miss_cause(session, replica, b)
+            };
+            prefix_cause.get_or_insert(c);
+            computed[c.index()] += bs;
+        }
+        computed[Cause::Cold.index()] += u64::from(tail_tokens);
+        RequestReport {
+            index,
+            t_us: t,
+            session,
+            replica,
+            hit_tokens: hits as u64 * bs,
+            computed,
+        }
+    }
+}

@@ -1,20 +1,16 @@
-[package]
-name = "mrmw-kvcache"
-version = "0.1.0"
+[workspace]
+resolver = "2"
+members = ["crates/mrmw-ring", "crates/kvscope-core"]
+
+[workspace.package]
 edition = "2021"
-description = "Lock-free multi-reader / multi-writer ring buffer (seqlock-tagged slots) that lives in shared memory across processes"
+rust-version = "1.80"
 license = "MIT OR Apache-2.0"
-readme = "README.md"
+repository = "https://github.com/ramanaj602/kvscope"
 
-[features]
-default = ["shm"]
-# Cross-process backing via shm_open + mmap. Disable it (`--no-default-features`)
-# to build a pure-Rust version with no libc calls -- that's the build Miri runs.
-shm = ["dep:libc"]
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
-[target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
-
-[[example]]
-name = "shm_demo"
-required-features = ["shm"]
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
