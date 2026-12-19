@@ -34,13 +34,17 @@ overwrites a newer entry.
 Mutation results for Loom 0.7.3 (also checked against git master,
 `d450c26`):
 
-| Mutant | Loom |
-|---|---|
-| Claim with "wait until not busy, then store busy" instead of a CAS | caught |
-| Drop the "newer position already here" check | caught |
-| Remove the writer's `fence(Release)` | **missed** |
-| Remove the reader's `fence(Acquire)` | **missed** |
-| Publish the stable tag with `Relaxed` | **missed** |
+| Mutant | Loom | Miri (16 weak-memory seeds) |
+|---|---|---|
+| Claim with "wait until not busy, then store busy" instead of a CAS | caught | not run |
+| Drop the "newer position already here" check | caught | not run |
+| Remove the writer's `fence(Release)` | **missed** | caught (torn read) |
+| Remove the reader's `fence(Acquire)` | **missed** | caught (torn read) |
+| Publish the stable tag with `Relaxed` | **missed** | caught (torn read) |
+
+CI gates on both columns: `scripts/mutation-check.sh loom` and
+`scripts/mutation-check.sh miri` each first check that the unmutated code
+passes, then fail if any of their mutants survives.
 
 The misses are a Loom false negative, not evidence the fences are
 unnecessary. Minimal reproduction: a writer that *loads* an atomic before a
@@ -59,6 +63,6 @@ if f.load(Acquire) == 2 { assert_eq!(d.load(Relaxed), 1); } // C11 allows d == 0
 
 The ring's writer does exactly that (it loads the tag, then CASes it), so
 Loom can't see ordering bugs here. Loom is used for what it does catch,
-claim-protocol interleavings. Ordering bugs are left to Miri's weak-memory
-emulation and the ARM stress test. The CI `miri-mutants` job reports which
-ordering mutants Miri catches.
+claim-protocol interleavings. Ordering bugs are caught by Miri's
+weak-memory emulation (run with `-Zmiri-many-seeds=0..16`), backed up by
+the ARM stress test.
