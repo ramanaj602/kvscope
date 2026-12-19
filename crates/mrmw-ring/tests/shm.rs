@@ -4,8 +4,8 @@
 //! (Miri can't make real system calls).
 #![cfg(all(unix, feature = "shm", not(miri)))]
 
-use mrmw_kvcache::shm::SharedRing;
-use mrmw_kvcache::{ReadError, RingBuffer};
+use mrmw_ring::shm::SharedRing;
+use mrmw_ring::{ReadError, RingBuffer};
 use std::io::ErrorKind;
 
 /// Per-process unique name so parallel test runs don't collide.

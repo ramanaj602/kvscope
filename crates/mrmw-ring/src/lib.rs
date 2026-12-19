@@ -36,7 +36,97 @@
 // `use` = `#include`, except it imports specific names.
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
+
+/// Marker for values that may live in a ring slot: plain bytes with no
+/// padding, safe to copy word by word.
+///
+/// The payload is copied with relaxed *atomic* loads and stores, 8 bytes at
+/// a time. That keeps the optimistic read free of data races in Rust's (and
+/// C11's) formal memory model, so Miri accepts it. Atomic integer accesses
+/// may not touch uninitialized bytes, so `T` must have no padding.
+///
+/// C: a struct you could `memcpy` into a `uint64_t[]` and back with no
+/// holes, e.g. `struct { uint64_t key; uint8_t val[48]; }`.
+///
+/// # Safety
+/// Implementors promise that every byte of `T` is initialized (no padding,
+/// no `MaybeUninit` fields) and that `T` holds no references or pointers
+/// that must stay valid across processes.
+pub unsafe trait Plain: Copy + Send + 'static {}
+
+macro_rules! impl_plain {
+    ($($t:ty),*) => { $(
+        // SAFETY: primitive integers and floats have no padding.
+        unsafe impl Plain for $t {}
+    )* };
+}
+impl_plain!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+// SAFETY: an array of padding-free elements has no padding.
+unsafe impl<T: Plain, const K: usize> Plain for [T; K] {}
+
+/// Store `src` into `dst` as relaxed atomic words (8 bytes, then single
+/// bytes for any tail).
+///
+/// # Safety
+/// `dst` must be valid for `size_of::<T>()` bytes, 8-byte aligned, and only
+/// ever accessed through these two helpers while shared.
+#[inline]
+unsafe fn atomic_store_value<T: Plain>(dst: *mut MaybeUninit<T>, src: &T) {
+    let n = std::mem::size_of::<T>();
+    let d = dst as *mut u8;
+    let s = src as *const T as *const u8;
+    debug_assert!(d.cast::<u64>().is_aligned());
+    let mut i = 0;
+    while i + 8 <= n {
+        // SAFETY: `src` is `Plain`, so all bytes are initialized; `i + 8 <= n`
+        // keeps both accesses in bounds; `d + i` is 8-aligned and shared
+        // only through atomics.
+        unsafe {
+            let w = (s.add(i) as *const u64).read_unaligned();
+            AtomicU64::from_ptr(d.add(i) as *mut u64).store(w, Ordering::Relaxed);
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: in bounds, initialized, shared only through atomics.
+        unsafe { AtomicU8::from_ptr(d.add(i)).store(*s.add(i), Ordering::Relaxed) };
+        i += 1;
+    }
+}
+
+/// Load a possibly torn copy of the value at `src` with relaxed atomics.
+/// The result stays `MaybeUninit` until the caller has validated the tag.
+///
+/// # Safety
+/// Same layout requirements as [`atomic_store_value`].
+#[inline]
+unsafe fn atomic_load_value<T: Plain>(src: *const MaybeUninit<T>) -> MaybeUninit<T> {
+    let n = std::mem::size_of::<T>();
+    let s = src as *mut u8; // atomics need *mut; the memory is in an UnsafeCell
+    let mut out = MaybeUninit::<T>::uninit();
+    let o = out.as_mut_ptr() as *mut u8;
+    debug_assert!(s.cast::<u64>().is_aligned());
+    let mut i = 0;
+    while i + 8 <= n {
+        // SAFETY: in bounds, 8-aligned, shared only through atomics; `o` is
+        // our own local buffer.
+        unsafe {
+            let w = AtomicU64::from_ptr(s.add(i) as *mut u64).load(Ordering::Relaxed);
+            (o.add(i) as *mut u64).write_unaligned(w);
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: as above, one byte at a time.
+        unsafe {
+            o.add(i)
+                .write(AtomicU8::from_ptr(s.add(i)).load(Ordering::Relaxed))
+        };
+        i += 1;
+    }
+    out
+}
 
 // The shm_open/mmap wrapper lives in src/shm.rs. It is only compiled on
 // Unix and only when the "shm" feature is on (it is by default).
@@ -94,10 +184,11 @@ pub struct Slot<T> {
 // what actually makes it safe. In C you'd never write this line -- C assumes
 // everything is shareable and leaves the correctness to you.
 //
-// `T: Copy + Send` limits T to plain-old-data that can move between threads:
+// `T: Plain` limits T to plain-old-data that can move between threads:
 // no destructors, no owned heap memory. (It does NOT forbid raw pointers
 // inside T -- for cross-process use, keep pointers out of T yourself.)
-unsafe impl<T: Copy + Send> Sync for Slot<T> {}
+// SAFETY: concurrent access to `value` is mediated by the tag protocol and only uses atomic word accesses.
+unsafe impl<T: Plain> Sync for Slot<T> {}
 
 /// The shared ring. `N` (number of slots) must be a power of two.
 ///
@@ -122,7 +213,7 @@ pub struct RingBuffer<T, const N: usize> {
 
 // `impl` block = the functions that operate on RingBuffer.
 // `&self` is the `ring_t *r` first argument C would take explicitly.
-impl<T: Copy + Send, const N: usize> RingBuffer<T, N> {
+impl<T: Plain, const N: usize> RingBuffer<T, N> {
     /// N - 1, used as `pos & MASK` instead of `pos % N`.
     /// The assert runs at COMPILE time: a non-power-of-two N won't build.
     /// C: _Static_assert((N & (N - 1)) == 0, "N must be a power of two");
@@ -160,6 +251,7 @@ impl<T: Copy + Send, const N: usize> RingBuffer<T, N> {
         // We use it (instead of a normal reference) because the struct isn't
         // valid yet, and Rust forbids references to invalid data.
         // `.write(x)` = plain store through the pointer: `*ptr = x;`
+        // SAFETY: the caller guarantees `p` is valid, aligned and exclusive (see # Safety); addr_of_mut! avoids references to uninitialized data.
         unsafe {
             std::ptr::addr_of_mut!((*p).write_cursor).write(AtomicU64::new(0));
             std::ptr::addr_of_mut!((*p)._pad0).write([0u8; 56]);
@@ -183,6 +275,7 @@ impl<T: Copy + Send, const N: usize> RingBuffer<T, N> {
     pub fn new_boxed() -> Box<Self> {
         // C: ring_t *p = aligned_alloc(64, sizeof(ring_t));
         let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `layout` is non-zero-sized; the null check handles allocation failure; init_in_place gets exclusive, aligned, SIZE-byte memory.
         unsafe {
             let p: *mut Self = std::alloc::alloc(layout) as *mut Self;
             if p.is_null() {
@@ -271,11 +364,16 @@ impl<T: Copy + Send, const N: usize> RingBuffer<T, N> {
         // busy mark above. Needed on ARM (your Mac); free on x86.
         fence(Ordering::Release);
 
-        // C: slot->value = value;
-        // `.get()` turns the UnsafeCell into a raw `MaybeUninit<T> *`;
-        // `.write()` stores the bytes without reading the old ones.
+        // C: for each 8-byte word w: atomic_store_explicit(&slot->value[w], ..., relaxed);
+        // `.get()` turns the UnsafeCell into a raw `MaybeUninit<T> *`.
+        // Word-sized relaxed atomics instead of a plain memcpy: a reader may
+        // be copying this slot right now, and with plain stores that would be
+        // a data race (UB) even though the reader throws the copy away.
+        // SAFETY: the slot's value field is in bounds, 8-byte aligned (it
+        // follows the 8-byte tag in a repr(C), 64-aligned struct) and only
+        // ever accessed through atomic_store_value / atomic_load_value.
         unsafe {
-            (*slot.value.get()).write(value);
+            atomic_store_value(slot.value.get(), &value);
         }
 
         slot.tag.store(pos * 2, Ordering::Release); // mark stable
@@ -334,9 +432,11 @@ impl<T: Copy + Send, const N: usize> RingBuffer<T, N> {
                 }
             }
 
-            // Optimistic copy, no lock held.
-            // C: T value = slot->value;
-            let value: T = unsafe { (*slot.value.get()).assume_init_read() };
+            // Optimistic copy, no lock held, as relaxed atomic words. It may
+            // be torn, so it stays MaybeUninit until the re-check passes.
+            // C: T value = slot->value;   (word by word, relaxed)
+            // SAFETY: same layout argument as in `push`.
+            let value: MaybeUninit<T> = unsafe { atomic_load_value(slot.value.get()) };
 
             // An acquire LOAD only orders what comes *after* it. This fence
             // keeps the copy above from being moved below the re-check.
@@ -346,7 +446,10 @@ impl<T: Copy + Send, const N: usize> RingBuffer<T, N> {
             // `value` is coherent. If it moved, throw the copy away.
             let t2: u64 = slot.tag.load(Ordering::Acquire);
             if t1 == t2 {
-                return Ok(value);
+                // SAFETY: the tag was stable and unchanged across the copy,
+                // so these bytes are exactly the ones the writer of `pos`
+                // stored from a valid, fully initialized `T`.
+                return Ok(unsafe { value.assume_init() });
             }
         }
         Err(ReadError::Contended)
@@ -413,5 +516,74 @@ mod tests {
             assert_eq!(r.read_at(i), Ok(i));
         }
         assert_eq!(r.read_at(6), Err(ReadError::NotYetWritten));
+    }
+}
+
+#[cfg(test)]
+mod plain_tests {
+    use super::*;
+
+    #[test]
+    fn odd_sized_values_round_trip() {
+        // 13 bytes: one 8-byte word plus a 5-byte tail.
+        let r = RingBuffer::<[u8; 13], 4>::new_boxed();
+        let v: [u8; 13] = std::array::from_fn(|i| i as u8 * 7);
+        let pos = r.push(v);
+        assert_eq!(r.read_at(pos), Ok(v));
+    }
+
+    #[test]
+    fn wide_aligned_values_round_trip() {
+        // u128 has 16-byte alignment, so the value sits at offset 16.
+        let r = RingBuffer::<[u128; 3], 2>::new_boxed();
+        let v = [u128::MAX, 0x0123_4567_89ab_cdef, 42];
+        let pos = r.push(v);
+        assert_eq!(r.read_at(pos), Ok(v));
+    }
+}
+
+#[cfg(test)]
+mod concurrent_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Two writers and one reader racing on a 4-slot ring. Small enough to
+    /// run under Miri, which checks every access for data races; natively it
+    /// is a quick smoke test. Each value is `[k, !k, k ^ 0x5a5a]` so a torn
+    /// read (words from two different pushes) is detectable.
+    #[test]
+    fn racing_writers_and_reader_never_tear() {
+        const PUSHES: u64 = if cfg!(miri) { 40 } else { 20_000 };
+        let ring: Arc<RingBuffer<[u64; 3], 4>> = Arc::from(RingBuffer::new_boxed());
+        let writers: Vec<_> = (0..2u64)
+            .map(|w| {
+                let r = Arc::clone(&ring);
+                std::thread::spawn(move || {
+                    for i in 0..PUSHES {
+                        let k = (w << 32) | i;
+                        r.push([k, !k, k ^ 0x5a5a]);
+                    }
+                })
+            })
+            .collect();
+        let reader = {
+            let r = Arc::clone(&ring);
+            std::thread::spawn(move || {
+                let mut ok = 0u64;
+                while r.write_cursor() < 2 * PUSHES {
+                    let newest = r.write_cursor().saturating_sub(1);
+                    if let Ok([k, nk, x]) = r.read_at(newest) {
+                        assert_eq!(nk, !k, "torn read");
+                        assert_eq!(x, k ^ 0x5a5a, "torn read");
+                        ok += 1;
+                    }
+                }
+                ok
+            })
+        };
+        for w in writers {
+            w.join().unwrap();
+        }
+        reader.join().unwrap();
     }
 }

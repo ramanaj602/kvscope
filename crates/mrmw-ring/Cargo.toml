@@ -1,0 +1,25 @@
+[package]
+name = "mrmw-ring"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lock-free multi-reader / multi-writer ring buffer (seqlock-tagged slots) that lives in shared memory across processes"
+readme = "README.md"
+
+[features]
+default = ["shm"]
+# Cross-process backing via shm_open + mmap. Disable it (`--no-default-features`)
+# to build a pure-Rust version with no libc calls -- that's the build Miri runs.
+shm = ["dep:libc"]
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[[example]]
+name = "shm_demo"
+required-features = ["shm"]
+
+[lints]
+workspace = true

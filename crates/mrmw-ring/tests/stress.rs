@@ -7,7 +7,7 @@
 //! Far too big for Miri's interpreter, so it's skipped there.
 #![cfg(not(miri))]
 
-use mrmw_kvcache::{ReadError, RingBuffer};
+use mrmw_ring::{Plain, ReadError, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
@@ -23,6 +23,9 @@ struct KvEntry {
     check: u64,
 }
 
+// SAFETY: repr(C), eight u64 fields, no padding.
+unsafe impl Plain for KvEntry {}
+
 impl KvEntry {
     fn new(key: u64) -> KvEntry {
         let mut words: [u64; 6] = [0; 6];
@@ -30,10 +33,16 @@ impl KvEntry {
         while i < 6 {
             // wrapping_mul = C's unsigned overflow behaviour (Rust panics on
             // overflow in debug builds unless you ask for wrapping).
-            words[i] = key.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(i as u32 * 7);
+            words[i] = key
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .rotate_left(i as u32 * 7);
             i += 1;
         }
-        KvEntry { key, words, check: !key }
+        KvEntry {
+            key,
+            words,
+            check: !key,
+        }
     }
 
     fn is_coherent(&self) -> bool {
