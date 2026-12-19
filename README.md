@@ -30,7 +30,9 @@ happened during that session's pause.
 ```
 crates/mrmw-ring/   Lock-free multi-reader/multi-writer ring in shared memory
                     (the event log kvscope's components share)
-.github/workflows/  CI: fmt, clippy, tests on x86 Linux + ARM macOS, MSRV, Miri
+.github/workflows/  CI: fmt, clippy, tests on x86 Linux + ARM macOS, MSRV, Miri, Loom
+docs/verification.md  How the ring is checked (Miri, Loom, mutation testing)
+scripts/            mutation-check.sh
 ```
 
 Coming next: `crates/kvscope-core` (event model + classifier),
@@ -42,6 +44,7 @@ Coming next: `crates/kvscope-core` (event model + classifier),
 ```sh
 cargo test --workspace --release
 cargo run --release -p mrmw-ring --example shm_demo
+RUSTFLAGS="--cfg loom" cargo test -p mrmw-ring --no-default-features --release --test loom
 ```
 
 ## License

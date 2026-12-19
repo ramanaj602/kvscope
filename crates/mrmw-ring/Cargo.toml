@@ -17,6 +17,10 @@ shm = ["dep:libc"]
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
+# Loom model checking: RUSTFLAGS="--cfg loom" cargo test -p mrmw-ring --no-default-features --release --test loom
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
 [[example]]
 name = "shm_demo"
 required-features = ["shm"]

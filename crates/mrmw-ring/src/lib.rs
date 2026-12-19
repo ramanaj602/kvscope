@@ -34,9 +34,22 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 // `use` = `#include`, except it imports specific names.
-use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
+
+/// Atomics, fences and spin hints. Normally these are `std`'s; under
+/// `RUSTFLAGS="--cfg loom"` they are Loom's, so the model checker sees
+/// every synchronizing operation. See `tests/loom.rs`.
+mod sync {
+    #[cfg(loom)]
+    pub(crate) use loom::hint::spin_loop;
+    #[cfg(loom)]
+    pub(crate) use loom::sync::atomic::{fence, AtomicU64, Ordering};
+    #[cfg(not(loom))]
+    pub(crate) use std::hint::spin_loop;
+    #[cfg(not(loom))]
+    pub(crate) use std::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
+}
+use sync::{fence, spin_loop, AtomicU64, Ordering};
 
 /// Marker for values that may live in a ring slot: plain bytes with no
 /// padding, safe to copy word by word.
@@ -71,6 +84,7 @@ unsafe impl<T: Plain, const K: usize> Plain for [T; K] {}
 /// # Safety
 /// `dst` must be valid for `size_of::<T>()` bytes, 8-byte aligned, and only
 /// ever accessed through these two helpers while shared.
+#[cfg(not(loom))]
 #[inline]
 unsafe fn atomic_store_value<T: Plain>(dst: *mut MaybeUninit<T>, src: &T) {
     let n = std::mem::size_of::<T>();
@@ -84,13 +98,13 @@ unsafe fn atomic_store_value<T: Plain>(dst: *mut MaybeUninit<T>, src: &T) {
         // only through atomics.
         unsafe {
             let w = (s.add(i) as *const u64).read_unaligned();
-            AtomicU64::from_ptr(d.add(i) as *mut u64).store(w, Ordering::Relaxed);
+            sync::AtomicU64::from_ptr(d.add(i) as *mut u64).store(w, Ordering::Relaxed);
         }
         i += 8;
     }
     while i < n {
         // SAFETY: in bounds, initialized, shared only through atomics.
-        unsafe { AtomicU8::from_ptr(d.add(i)).store(*s.add(i), Ordering::Relaxed) };
+        unsafe { sync::AtomicU8::from_ptr(d.add(i)).store(*s.add(i), Ordering::Relaxed) };
         i += 1;
     }
 }
@@ -100,6 +114,7 @@ unsafe fn atomic_store_value<T: Plain>(dst: *mut MaybeUninit<T>, src: &T) {
 ///
 /// # Safety
 /// Same layout requirements as [`atomic_store_value`].
+#[cfg(not(loom))]
 #[inline]
 unsafe fn atomic_load_value<T: Plain>(src: *const MaybeUninit<T>) -> MaybeUninit<T> {
     let n = std::mem::size_of::<T>();
@@ -112,7 +127,7 @@ unsafe fn atomic_load_value<T: Plain>(src: *const MaybeUninit<T>) -> MaybeUninit
         // SAFETY: in bounds, 8-aligned, shared only through atomics; `o` is
         // our own local buffer.
         unsafe {
-            let w = AtomicU64::from_ptr(s.add(i) as *mut u64).load(Ordering::Relaxed);
+            let w = sync::AtomicU64::from_ptr(s.add(i) as *mut u64).load(Ordering::Relaxed);
             (o.add(i) as *mut u64).write_unaligned(w);
         }
         i += 8;
@@ -121,17 +136,106 @@ unsafe fn atomic_load_value<T: Plain>(src: *const MaybeUninit<T>) -> MaybeUninit
         // SAFETY: as above, one byte at a time.
         unsafe {
             o.add(i)
-                .write(AtomicU8::from_ptr(s.add(i)).load(Ordering::Relaxed))
+                .write(sync::AtomicU8::from_ptr(s.add(i)).load(Ordering::Relaxed))
         };
         i += 1;
     }
     out
 }
 
+/// A slot's value bytes.
+///
+/// Normal builds: the `T` itself, inline, accessed only through the
+/// relaxed-atomic word copies above. `repr(transparent)` keeps the shared
+/// memory layout exactly the C struct in the module docs.
+#[cfg(not(loom))]
+#[repr(transparent)]
+struct Payload<T>(std::cell::UnsafeCell<MaybeUninit<T>>);
+
+#[cfg(not(loom))]
+impl<T: Plain> Payload<T> {
+    /// # Safety
+    /// Caller must hold the slot (tag is busy and ours).
+    #[inline]
+    unsafe fn store(&self, v: &T) {
+        // SAFETY: the value field is in bounds, 8-byte aligned (it follows
+        // the 8-byte tag in a repr(C), 64-aligned struct) and only ever
+        // accessed through these atomic word copies.
+        unsafe { atomic_store_value(self.0.get(), v) }
+    }
+
+    /// Possibly torn copy; validate the tag before `assume_init`.
+    #[inline]
+    fn load(&self) -> MaybeUninit<T> {
+        // SAFETY: as in `store`; loads of `Plain` bytes are always defined.
+        unsafe { atomic_load_value(self.0.get()) }
+    }
+}
+
+/// Loom builds: Loom can't model atomics created from raw pointers, so the
+/// payload is a boxed array of Loom `AtomicU64` words instead. Same
+/// protocol, same orderings (relaxed word stores and loads); only the
+/// storage differs. Loom then explores every way those relaxed words can
+/// be observed, including reads that mix words from two different pushes.
+#[cfg(loom)]
+struct Payload<T> {
+    words: Box<[AtomicU64]>,
+    _t: std::marker::PhantomData<fn() -> T>,
+}
+
+#[cfg(loom)]
+impl<T: Plain> Payload<T> {
+    const WORDS: usize = std::mem::size_of::<T>().div_ceil(8);
+
+    fn new() -> Self {
+        Payload {
+            words: (0..Self::WORDS).map(|_| AtomicU64::new(0)).collect(),
+            _t: std::marker::PhantomData,
+        }
+    }
+
+    /// # Safety
+    /// Same contract as the non-Loom version (kept `unsafe` so call sites
+    /// are identical).
+    unsafe fn store(&self, v: &T) {
+        let mut buf = vec![0u64; Self::WORDS];
+        // SAFETY: `buf` holds at least size_of::<T>() bytes; `T: Plain` so
+        // every source byte is initialized.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                v as *const T as *const u8,
+                buf.as_mut_ptr() as *mut u8,
+                std::mem::size_of::<T>(),
+            )
+        };
+        for (w, x) in self.words.iter().zip(buf) {
+            w.store(x, Ordering::Relaxed);
+        }
+    }
+
+    fn load(&self) -> MaybeUninit<T> {
+        let buf: Vec<u64> = self
+            .words
+            .iter()
+            .map(|w| w.load(Ordering::Relaxed))
+            .collect();
+        let mut out = MaybeUninit::<T>::uninit();
+        // SAFETY: `buf` holds at least size_of::<T>() bytes; `out` is ours.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buf.as_ptr() as *const u8,
+                out.as_mut_ptr() as *mut u8,
+                std::mem::size_of::<T>(),
+            )
+        };
+        out
+    }
+}
+
 // The shm_open/mmap wrapper lives in src/shm.rs. It is only compiled on
 // Unix and only when the "shm" feature is on (it is by default).
 // C: #if defined(__unix__) && defined(FEATURE_SHM)  #include "shm.h"  #endif
-#[cfg(all(unix, feature = "shm"))]
+#[cfg(all(unix, feature = "shm", not(loom)))]
 pub mod shm;
 
 /// Tag value of a slot that has never been written: 0xFFFF_FFFF_FFFF_FFFE.
@@ -143,7 +247,9 @@ pub mod shm;
 pub const EMPTY_TAG: u64 = !1;
 
 /// How many optimistic read attempts before giving up with `Contended`.
-pub const READ_RETRIES: u32 = 64;
+/// Loom builds use 2 so the exhaustive search stays small; two attempts
+/// still cover "first copy torn, retry succeeds".
+pub const READ_RETRIES: u32 = if cfg!(loom) { 2 } else { 64 };
 
 /// Why `read_at` could not return a value.
 ///
@@ -172,11 +278,12 @@ pub enum ReadError {
 #[repr(C, align(64))]
 pub struct Slot<T> {
     tag: AtomicU64,
+    // Payload<T> wraps UnsafeCell<MaybeUninit<T>>:
     // UnsafeCell: "this field may be written through a shared pointer".
     //   C has no equivalent because C always allows that.
     // MaybeUninit<T>: "these bytes may not hold a valid T yet".
     //   C: union { T value; char raw[sizeof(T)]; }
-    value: UnsafeCell<MaybeUninit<T>>,
+    value: Payload<T>,
 }
 
 // Promise the compiler that a Slot may be used from many threads at once.
@@ -244,6 +351,7 @@ impl<T: Plain, const N: usize> RingBuffer<T, N> {
     /// and nobody else may touch that memory until this returns.
     /// (An `unsafe fn` is one whose caller must uphold rules the compiler
     /// can't check -- i.e. a normal C function.)
+    #[cfg(not(loom))]
     pub unsafe fn init_in_place(p: *mut Self) {
         let _ = Self::MASK; // forces the power-of-two check above
 
@@ -272,6 +380,7 @@ impl<T: Plain, const N: usize> RingBuffer<T, N> {
     ///
     /// `Box<T>` is an owning pointer: C's `malloc` + automatic `free` when
     /// the Box goes out of scope.
+    #[cfg(not(loom))]
     pub fn new_boxed() -> Box<Self> {
         // C: ring_t *p = aligned_alloc(64, sizeof(ring_t));
         let layout = std::alloc::Layout::new::<Self>();
@@ -284,6 +393,22 @@ impl<T: Plain, const N: usize> RingBuffer<T, N> {
             Self::init_in_place(p);
             Box::from_raw(p) // hand ownership of `p` to a Box
         }
+    }
+
+    /// Loom build of [`new_boxed`](Self::new_boxed): same fields, built
+    /// normally because Loom atomics can't live in raw memory. Must be
+    /// called inside `loom::model`.
+    #[cfg(loom)]
+    pub fn new_boxed() -> Box<Self> {
+        let _ = Self::MASK;
+        Box::new(RingBuffer {
+            write_cursor: AtomicU64::new(0),
+            _pad0: [0u8; 56],
+            slots: std::array::from_fn(|_| Slot {
+                tag: AtomicU64::new(EMPTY_TAG),
+                value: Payload::new(),
+            }),
+        })
     }
 
     /// Publish `value`. Returns the absolute position it was written to.
@@ -334,7 +459,7 @@ impl<T: Plain, const N: usize> RingBuffer<T, N> {
             // `loop` = `for (;;)`
             let current: u64 = slot.tag.load(Ordering::Acquire);
             if current & 1 == 1 {
-                std::hint::spin_loop(); // C: _mm_pause() / ARM `yield`
+                spin_loop(); // C: _mm_pause() / ARM `yield`
                 continue; // another writer is mid-publish on this slot
             }
             if current != EMPTY_TAG && (current >> 1) > pos {
@@ -365,16 +490,11 @@ impl<T: Plain, const N: usize> RingBuffer<T, N> {
         fence(Ordering::Release);
 
         // C: for each 8-byte word w: atomic_store_explicit(&slot->value[w], ..., relaxed);
-        // `.get()` turns the UnsafeCell into a raw `MaybeUninit<T> *`.
         // Word-sized relaxed atomics instead of a plain memcpy: a reader may
         // be copying this slot right now, and with plain stores that would be
         // a data race (UB) even though the reader throws the copy away.
-        // SAFETY: the slot's value field is in bounds, 8-byte aligned (it
-        // follows the 8-byte tag in a repr(C), 64-aligned struct) and only
-        // ever accessed through atomic_store_value / atomic_load_value.
-        unsafe {
-            atomic_store_value(slot.value.get(), &value);
-        }
+        // SAFETY: the CAS above made the slot busy-and-ours.
+        unsafe { slot.value.store(&value) };
 
         slot.tag.store(pos * 2, Ordering::Release); // mark stable
         pos // no `return` needed: the last expression is the return value
@@ -414,7 +534,7 @@ impl<T: Plain, const N: usize> RingBuffer<T, N> {
 
             let t1: u64 = slot.tag.load(Ordering::Acquire);
             if t1 & 1 == 1 {
-                std::hint::spin_loop();
+                spin_loop();
                 continue; // writer mid-publish, try again
             }
             if t1 == EMPTY_TAG {
@@ -435,8 +555,7 @@ impl<T: Plain, const N: usize> RingBuffer<T, N> {
             // Optimistic copy, no lock held, as relaxed atomic words. It may
             // be torn, so it stays MaybeUninit until the re-check passes.
             // C: T value = slot->value;   (word by word, relaxed)
-            // SAFETY: same layout argument as in `push`.
-            let value: MaybeUninit<T> = unsafe { atomic_load_value(slot.value.get()) };
+            let value: MaybeUninit<T> = slot.value.load();
 
             // An acquire LOAD only orders what comes *after* it. This fence
             // keeps the copy above from being moved below the re-check.
@@ -463,7 +582,7 @@ impl<T: Plain, const N: usize> RingBuffer<T, N> {
 
 // Unit tests. `#[cfg(test)]` = only compiled by `cargo test`.
 // C: #ifdef UNIT_TEST ... #endif
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
@@ -519,7 +638,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod plain_tests {
     use super::*;
 
@@ -542,7 +661,7 @@ mod plain_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod concurrent_tests {
     use super::*;
     use std::sync::Arc;

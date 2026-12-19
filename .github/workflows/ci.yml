@@ -62,3 +62,29 @@ jobs:
       - run: cargo miri test -p mrmw-ring --no-default-features --lib
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
+
+  loom:
+    name: Loom (exhaustive interleavings) + mutation check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Loom model checking
+        run: cargo test -p mrmw-ring --no-default-features --release --test loom
+        env:
+          RUSTFLAGS: --cfg loom -D warnings
+      - name: Mutation check (claim-protocol bugs must be caught)
+        run: scripts/mutation-check.sh loom
+
+  miri-mutants:
+    name: Miri mutation report (ordering bugs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri setup
+      # Report-only until we know which ordering mutants Miri's weak-memory
+      # emulation can see; then this becomes a gate. See docs/verification.md.
+      - run: scripts/mutation-check.sh miri --report

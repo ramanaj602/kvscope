@@ -5,7 +5,7 @@
 //! This is evidence, not proof: it only covers the interleavings the OS
 //! happened to produce. Loom is what checks all of them (see README).
 //! Far too big for Miri's interpreter, so it's skipped there.
-#![cfg(not(miri))]
+#![cfg(not(any(miri, loom)))]
 
 use mrmw_ring::{Plain, ReadError, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

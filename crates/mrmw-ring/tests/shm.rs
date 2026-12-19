@@ -2,7 +2,7 @@
 //! different virtual addresses) must see each other's writes.
 //! Only built on Unix with the "shm" feature, and never under Miri
 //! (Miri can't make real system calls).
-#![cfg(all(unix, feature = "shm", not(miri)))]
+#![cfg(all(unix, feature = "shm", not(miri), not(loom)))]
 
 use mrmw_ring::shm::SharedRing;
 use mrmw_ring::{ReadError, RingBuffer};
