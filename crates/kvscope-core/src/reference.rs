@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! A naive, obviously-correct statement of the rules in [`Cause`].
 //!
 //! [`classify_at`] looks at one request and recomputes everything it needs

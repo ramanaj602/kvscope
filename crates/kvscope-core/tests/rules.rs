@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! One small hand-written scenario per rule, plus trace I/O and errors.
 
 use kvscope_core::{read_trace, write_trace, Cause, Classifier, Event, RequestReport, TraceError};

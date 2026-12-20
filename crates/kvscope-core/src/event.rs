@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! The trace format: one JSON object per line, ordered by time.
 //!
 //! ```text

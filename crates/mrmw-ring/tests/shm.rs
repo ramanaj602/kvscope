@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Shared-memory tests: two separate mappings of the same object (at
 //! different virtual addresses) must see each other's writes.
 //! Only built on Unix with the "shm" feature, and never under Miri

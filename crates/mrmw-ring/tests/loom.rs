@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Loom model checking of `push` / `read_at`.
 //!
 //! The stress test only sees the interleavings the OS happens to produce.
