@@ -1,8 +1,14 @@
-# How mrmw-ring is checked
+# Verification
 
-The ring is the one piece of kvscope with `unsafe` code and hand-written
-memory orderings, so it gets several independent checks. Each one catches
-things the others miss.
+kvscope has two kinds of code to check. The event log (`mrmw-ring`) has
+`unsafe` code and hand-written memory orderings. The classifier
+(`kvscope-core`) has no `unsafe` code, but its rules must be exactly right,
+because every reported number depends on them.
+
+## The event log: mrmw-ring
+
+The ring gets several independent checks. Each one catches things the
+others miss.
 
 | Check | What it covers | Where |
 |---|---|---|
@@ -13,7 +19,7 @@ things the others miss.
 | Loom | Every interleaving of 2 writers and a reader, up to 3 preemptions | `tests/loom.rs`, CI `loom` job |
 | Mutation check | Breaks the code on purpose and requires a checker to fail | `scripts/mutation-check.sh` |
 
-## Loom
+### Loom
 
 ```sh
 RUSTFLAGS="--cfg loom" cargo test -p mrmw-ring --no-default-features --release --test loom
@@ -29,7 +35,7 @@ The three tests check that a successful read is never torn, that a reader
 who sees the stable tag also sees the data, and that a lapped writer never
 overwrites a newer entry.
 
-### What Loom catches, and a limitation
+#### What Loom catches, and a limitation
 
 Mutation results for Loom 0.7.3 (also checked against git master,
 `d450c26`):
@@ -67,3 +73,22 @@ Loom can't see ordering bugs here. Loom is used for what it does catch,
 claim-protocol interleavings. Ordering bugs are caught by Miri's
 weak-memory emulation (run with `-Zmiri-many-seeds=0..16`), backed up by
 the ARM stress test.
+
+## The classifier: kvscope-core
+
+| Check | What it covers | Where |
+|---|---|---|
+| Scenario tests | One hand-written case per rule, plus trace I/O and every error | `tests/rules.rs` |
+| Naive reference | The rules restated as a slow, obviously correct function of the whole history | `src/reference.rs` |
+| Property tests | 2000 random traces: the classifier matches the reference, and every report satisfies partition, conservation, hits-are-a-prefix and `tool_pause` soundness | `tests/properties.rs` |
+| Lean proofs | The same four properties, proved for all traces rather than sampled | `proofs/` (**not yet written**) |
+
+The random traces use few blocks, replicas and sessions, and frequent equal
+timestamps, so collisions and edge cases come up often. They found one real
+bug in the rules: an eviction and a `tool_start` with the same timestamp
+were compared by time, which got their order wrong. "In a tool call" is
+now decided by stream position (see [classification](classification.md)).
+
+Mutating the classifier confirmed the property tests have teeth: every
+mutant that changes behavior is caught. The two that survive are
+equivalent (they compare positions that can never be equal).

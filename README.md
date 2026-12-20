@@ -17,10 +17,13 @@ start/end events, then labels every recomputed prefill token with a cause:
 | `capacity` | Evicted under general memory pressure. |
 | `wrong_replica` | Cached, but on a different replica than the one serving the request. |
 
-The classifier is small, pure Rust, and its key properties are proved in
-Lean 4: every recomputed token gets exactly one cause, the per-cause counts
-add up to the total, and `tool_pause` fires only when the eviction really
-happened during that session's pause.
+The classifier is small, safe Rust. Its key properties are checked by
+property tests today, and Lean 4 proofs are in progress: every recomputed
+token gets exactly one cause, the per-cause counts add up to the total, and
+`tool_pause` fires only when the eviction really happened during that
+session's pause.
+
+Documentation: [docs/](docs/README.md).
 
 > **Status:** under active development toward v0.1.0 (Dec 31, 2026).
 > This README will be replaced by the full guide at release.
@@ -33,12 +36,13 @@ crates/mrmw-ring/   Lock-free multi-reader/multi-writer ring in shared memory
 crates/kvscope-core/  Trace format (JSON Lines) and the cause classifier;
                     safe Rust, checked against a naive reference by property tests
 .github/workflows/  CI: fmt, clippy, tests on x86 Linux + ARM macOS, MSRV, Miri, Loom
-docs/verification.md  How the ring is checked (Miri, Loom, mutation testing)
+docs/               Overview, architecture, classification rules, trace format,
+                    running, results, verification
 scripts/            mutation-check.sh
 ```
 
 Coming next: `crates/kvscope` (CLI: record, analyze, report), `proofs/` (Lean 4),
-`harness/` (vLLM launcher + agent driver), `docs/`.
+`harness/` (vLLM launcher + agent driver).
 
 ## Build
 
