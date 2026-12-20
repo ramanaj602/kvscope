@@ -1,4 +1,7 @@
 -- SPDX-License-Identifier: MIT OR Apache-2.0
+import Lean
+import KvScope
+
 /-!
 Reads a kvscope trace (JSON Lines) on stdin and prints one line per request,
 computed by the Lean model:
@@ -7,8 +10,6 @@ computed by the Lean model:
 
 `scripts/lean-diffcheck.sh` compares this with the Rust classifier's output.
 -/
-import Lean
-import KvScope
 
 open Lean KvScope
 
