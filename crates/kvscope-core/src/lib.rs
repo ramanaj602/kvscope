@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! kvscope-core: why was that prefill recomputed?
 //!
 //! Feed the classifier a time-ordered stream of [`Event`]s: KV-cache events

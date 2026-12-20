@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Multi-threaded stress test: 8 writers x 200,000 pushes while 4 readers
 //! hammer positions right behind the write cursor, checking every
 //! successful read for tearing (bytes mixed from two different writes).

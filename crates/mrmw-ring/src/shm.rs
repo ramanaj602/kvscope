@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cross-process backing: a `RingBuffer` living in a POSIX shared-memory
 //! object. These are the exact libc calls you'd make in C
 //! (shm_open, ftruncate, mmap, munmap, shm_unlink), called through the

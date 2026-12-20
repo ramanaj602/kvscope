@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Mutation check: break mrmw-ring on purpose and require that a checker
 # notices. A test suite that still passes on broken code proves nothing.
 #

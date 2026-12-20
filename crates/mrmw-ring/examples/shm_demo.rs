@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! A real cross-process run: one writer process and three reader processes,
 //! all mapping the same shared-memory ring, each at its own virtual address.
 //!

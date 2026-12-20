@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Property tests: on random valid traces, the streaming classifier agrees
 //! with the naive reference, and its reports satisfy the invariants the
 //! Lean model proves (partition, conservation, tool_pause soundness).
