@@ -11,7 +11,7 @@
 |---|---|---|
 | Shared-memory event log | [`crates/mrmw-ring`](../crates/mrmw-ring) | Done. Lock-free multi-writer ring; checked with Miri, Loom and stress tests on x86 and ARM |
 | Event model and classifier | [`crates/kvscope-core`](../crates/kvscope-core) | Done. Trace format, streaming classifier, naive reference, property tests |
-| Lean model and proofs | `proofs/` | Not yet written |
+| Lean model and proofs | [`proofs/`](../proofs) | Done. Four properties proved; the compiled model agrees with the Rust classifier on random traces |
 | vLLM event adapter | `crates/kvscope` | Not yet written |
 | Agent harness adapter | `harness/` | Not yet written |
 | Command-line tool (record, analyze, report) | `crates/kvscope` | Not yet written |
