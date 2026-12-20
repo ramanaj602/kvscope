@@ -17,11 +17,11 @@ start/end events, then labels every recomputed prefill token with a cause:
 | `capacity` | Evicted under general memory pressure. |
 | `wrong_replica` | Cached, but on a different replica than the one serving the request. |
 
-The classifier is small, safe Rust. Its key properties are checked by
-property tests today, and Lean 4 proofs are in progress: every recomputed
-token gets exactly one cause, the per-cause counts add up to the total, and
-`tool_pause` fires only when the eviction really happened during that
-session's pause.
+The classifier is small, safe Rust. Its key properties are proved in Lean 4
+for a model of the classifier, and the Rust code is checked against that
+model on random traces: every recomputed token gets exactly one cause, the
+per-cause counts add up to the total, and `tool_pause` fires only when the
+eviction really happened during that session's pause.
 
 Documentation: [docs/](docs/README.md).
 
@@ -36,12 +36,13 @@ crates/mrmw-ring/   Lock-free multi-reader/multi-writer ring in shared memory
 crates/kvscope-core/  Trace format (JSON Lines) and the cause classifier;
                     safe Rust, checked against a naive reference by property tests
 .github/workflows/  CI: fmt, clippy, tests on x86 Linux + ARM macOS, MSRV, Miri, Loom
+proofs/             Lean 4 model of the classifier and its proofs
 docs/               Overview, architecture, classification rules, trace format,
                     running, results, verification
 scripts/            mutation-check.sh
 ```
 
-Coming next: `crates/kvscope` (CLI: record, analyze, report), `proofs/` (Lean 4),
+Coming next: `crates/kvscope` (CLI: record, analyze, report),
 `harness/` (vLLM launcher + agent driver).
 
 ## Build
@@ -50,6 +51,8 @@ Coming next: `crates/kvscope` (CLI: record, analyze, report), `proofs/` (Lean 4)
 cargo test --workspace --release
 cargo run --release -p mrmw-ring --example shm_demo
 RUSTFLAGS="--cfg loom" cargo test -p mrmw-ring --no-default-features --release --test loom
+(cd proofs && lake build)          # needs elan: https://github.com/leanprover/elan
+scripts/lean-diffcheck.sh 1000     # Rust vs Lean on random traces
 ```
 
 ## License

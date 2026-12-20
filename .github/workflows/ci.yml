@@ -87,3 +87,25 @@ jobs:
       - run: cargo miri setup
       # Loom can't see these (docs/verification.md), so Miri must.
       - run: scripts/mutation-check.sh miri
+
+  lean:
+    name: Lean proofs + Rust/Lean differential test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build the model and proofs
+        working-directory: proofs
+        run: lake build
+      - name: No sorry; only standard axioms
+        working-directory: proofs
+        run: |
+          lake env lean CheckAxioms.lean | tee axioms.txt
+          ! grep -q sorryAx axioms.txt
+      - name: Rust and Lean agree on 1000 random traces
+        run: scripts/lean-diffcheck.sh 1000

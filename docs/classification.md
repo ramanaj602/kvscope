@@ -63,8 +63,8 @@ For every request:
 - **`tool_pause` is sound:** it is only reported if a block of the request
   was actually evicted while that session was in a tool call.
 
-These are checked by property tests today and will be proved in Lean (see
-[Verification](verification.md)).
+These are proved in Lean for a model of the classifier, and the Rust code
+is checked against that model (see [Verification](verification.md)).
 
 ## Worked examples
 

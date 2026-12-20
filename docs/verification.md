@@ -81,7 +81,8 @@ the ARM stress test.
 | Scenario tests | One hand-written case per rule, plus trace I/O and every error | `tests/rules.rs` |
 | Naive reference | The rules restated as a slow, obviously correct function of the whole history | `src/reference.rs` |
 | Property tests | 2000 random traces: the classifier matches the reference, and every report satisfies partition, conservation, hits-are-a-prefix and `tool_pause` soundness | `tests/properties.rs` |
-| Lean proofs | The same four properties, proved for all traces rather than sampled | `proofs/` (**not yet written**) |
+| Lean proofs | The same four properties, proved for every history and request | `proofs/KvScope/Proofs.lean` |
+| Rust vs Lean | The Lean model compiled to an executable; it and the Rust classifier must give identical reports on 1000 random traces | `scripts/lean-diffcheck.sh` |
 
 The random traces use few blocks, replicas and sessions, and frequent equal
 timestamps, so collisions and edge cases come up often. They found one real
@@ -92,3 +93,35 @@ now decided by stream position (see [classification](classification.md)).
 Mutating the classifier confirmed the property tests have teeth: every
 mutant that changes behavior is caught. The two that survive are
 equivalent (they compare positions that can never be equal).
+
+### Lean proofs
+
+`proofs/KvScope/Model.lean` states the rules in Lean, in the same
+replay-the-history style as `reference.rs`. `proofs/KvScope/Proofs.lean`
+proves, for every history and every request:
+
+| Theorem | Statement |
+|---|---|
+| `classifyBlocks_length` | Exactly one outcome per block: a hit, or computed with one cause |
+| `request_conservation` | Hit tokens plus computed tokens of all four causes equal blocks × block size + tail |
+| `hits_are_prefix` | No hit comes after a computed block |
+| `toolPause_sound` | A `tool_pause` outcome means some block of the request was evicted, from a replica that held it, by an event while that session was in a tool call |
+
+CI prints the axioms each theorem depends on and fails on `sorryAx`. They
+use only `propext` and `Quot.sound`, Lean's standard axioms.
+
+The proofs are about the Lean model, not the Rust code directly. The link
+between them is the differential test: `proofs/Main.lean` compiles the model
+into a program that reads traces, and `scripts/lean-diffcheck.sh` runs it and
+the Rust classifier on the same 1000 random traces (about 7,800 requests,
+with every cause represented) and requires identical output. The Lean model
+ignores timestamps and uses only event order; the Rust classifier rejects
+traces whose timestamps go backwards, so for valid traces the two read the
+same events.
+
+Build locally with [elan](https://github.com/leanprover/elan):
+
+```sh
+cd proofs && lake build
+cd .. && scripts/lean-diffcheck.sh 1000
+```
