@@ -149,3 +149,169 @@ async fn listen_replay_merge_classify() {
         "only the partial tail"
     );
 }
+
+/// A fake vLLM replica: publishes `batches` live (repeating the last one so
+/// a late subscriber still gets something) and serves them all on replay.
+async fn fake_vllm(batches: Vec<(u64, Vec<u8>)>) -> (String, String) {
+    let mut publ = PubSocket::new();
+    let ep = publ.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+    let mut router = RouterSocket::new();
+    let replay_ep = router.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+    let buffered = batches.clone();
+    tokio::spawn(async move {
+        loop {
+            let req = router.recv().await.unwrap().into_vec();
+            let (id, start) = (
+                req[0].clone(),
+                u64::from_be_bytes(req[2][..].try_into().unwrap()),
+            );
+            for (seq, p) in buffered.iter().filter(|(s, _)| *s >= start) {
+                let f = vec![
+                    id.clone(),
+                    Bytes::new(),
+                    Bytes::new(),
+                    Bytes::copy_from_slice(&seq.to_be_bytes()),
+                    Bytes::from(p.clone()),
+                ];
+                router.send(msg(f)).await.unwrap();
+            }
+            let end = vec![
+                id,
+                Bytes::new(),
+                Bytes::new(),
+                Bytes::copy_from_slice(&(-1i64).to_be_bytes()),
+                Bytes::new(),
+            ];
+            router.send(msg(end)).await.unwrap();
+        }
+    });
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let frame = |seq: u64, p: &Vec<u8>| {
+            msg(vec![
+                Bytes::new(),
+                Bytes::copy_from_slice(&seq.to_be_bytes()),
+                Bytes::from(p.clone()),
+            ])
+        };
+        for (seq, p) in &batches {
+            publ.send(frame(*seq, p)).await.unwrap();
+        }
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (seq, p) = batches.last().unwrap();
+            publ.send(frame(*seq, p)).await.unwrap();
+        }
+    });
+    (ep, replay_ep)
+}
+
+async fn record(
+    replica: u32,
+    (endpoint, replay): (String, String),
+    live_messages: u64,
+) -> (Vec<u8>, kvscope::engine::Stats) {
+    let cfg = listen::ListenConfig {
+        replica,
+        endpoint,
+        replay: Some(replay),
+        topic: String::new(),
+        max_messages: Some(live_messages),
+        idle_timeout: Some(Duration::from_secs(5)),
+    };
+    let mut log = Vec::new();
+    let stats = tokio::time::timeout(Duration::from_secs(20), listen::listen(&cfg, &mut log))
+        .await
+        .expect("listener finished")
+        .unwrap();
+    (log, stats)
+}
+
+/// Kevin Zimmerman's experiment (vLLM 0.35, Qwen3.5-0.8B, two replicas),
+/// scaled down: a hybrid model with three Mamba groups and one
+/// full-attention group (group 3), Mamba stores with no hashes, the same
+/// hashes in several groups, plus one undecodable event and one
+/// undecodable batch. A prompt warmed on replica 0 and then sent to
+/// replica 1 must come back as wrong_replica, its tail as cold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hybrid_model_two_replicas_wrong_replica() {
+    let blocks = [11, 12, 13, 14, 15];
+    let tokens: Vec<u32> = (1..=20).collect(); // 5 blocks of 4
+    let replica0 = vec![
+        (
+            0,
+            encode::batch(
+                1.0,
+                vec![
+                    encode::stored_without_hashes(0),
+                    encode::stored_in_group(&blocks, None, &tokens, 4, 0, "mamba"),
+                    encode::stored_in_group(&blocks, None, &tokens, 4, 3, "full_attention"),
+                    encode::stored_in_group(&blocks, None, &tokens, 4, 1, "mamba"),
+                    rmpv::Value::from("not an event"),
+                ],
+            ),
+        ),
+        (1, b"\xc1 not msgpack".to_vec()),
+        (
+            2,
+            encode::batch(1.5, vec![encode::removed_in_group(&[11], 1)]),
+        ),
+        (3, encode::batch(1.9, vec![])),
+    ];
+    let replica1 = vec![(0, encode::batch(1.9, vec![]))];
+    let (f0, f1) = (fake_vllm(replica0).await, fake_vllm(replica1).await);
+    let ((log0, s0), (log1, _)) = tokio::join!(record(0, f0, 6), record(1, f1, 3));
+
+    assert_eq!(s0.modelled_group, Some(3));
+    assert_eq!(
+        s0.batches, 4,
+        "the bad batch still counts as received: {s0:?}"
+    );
+    assert_eq!(s0.missing, 0);
+    assert_eq!(s0.malformed_events, 2, "one bad event, one bad batch");
+    assert!(
+        s0.skipped_group >= 4,
+        "Mamba stores and the Mamba removal: {s0:?}"
+    );
+
+    // The harness stamps each prompt when it is sent, before vLLM's stores
+    // for that prefill (Kevin's first finding).
+    let harness = format!(
+        "{}\n{}\n",
+        format_args!(
+            r#"{{"kind":"prompt","t_us":900000,"session":1,"replica":0,"token_ids":{:?}}}"#,
+            [tokens.clone(), vec![21, 22, 23]].concat()
+        ),
+        format_args!(
+            r#"{{"kind":"prompt","t_us":2000000,"session":2,"replica":1,"token_ids":{:?}}}"#,
+            [tokens.clone(), vec![21, 22, 23]].concat()
+        ),
+    );
+    let inputs: Vec<(String, Box<dyn BufRead>)> = vec![
+        ("engine-0".into(), Box::new(std::io::Cursor::new(log0))),
+        ("engine-1".into(), Box::new(std::io::Cursor::new(log1))),
+        (
+            "harness".into(),
+            Box::new(std::io::Cursor::new(harness.into_bytes())),
+        ),
+    ];
+    let (events, _) = merge::merge(inputs, 4).unwrap();
+    let mut trace = Vec::new();
+    kvscope_core::write_trace(&mut trace, &events).unwrap();
+    let a = analyze::analyze(&trace[..]).unwrap();
+
+    let warm = &a.by_session[&1];
+    assert_eq!(
+        (warm.hit_tokens, warm.computed[Cause::Cold.index()]),
+        (0, 23),
+        "warm-up: all cold"
+    );
+    let moved = &a.by_session[&2];
+    assert_eq!(moved.hit_tokens, 0);
+    assert_eq!(
+        moved.computed[Cause::WrongReplica.index()],
+        20,
+        "5 blocks still on replica 0"
+    );
+    assert_eq!(moved.computed[Cause::Cold.index()], 3, "the uncached tail");
+}

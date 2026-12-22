@@ -7,13 +7,29 @@
 //! block ids. Trace readers ignore those extra fields, so an engine log is
 //! itself a valid trace of engine events.
 //!
-//! What the model counts as "the replica's prefix cache" is GPU blocks of
-//! KV-cache group 0. Events for other media (CPU or storage offload tiers)
-//! and other groups (hybrid models) are skipped and counted in [`Stats`].
+//! What the model counts as "the replica's prefix cache" is the GPU blocks
+//! of one KV-cache group:
+//!
+//! - Events with no group (single-group models on older vLLM) are modelled.
+//! - When vLLM names each group's kind, the modelled group is the first one
+//!   seen whose kind is `full_attention` or `mla_attention`. Hybrid models
+//!   also have Mamba or sliding-window groups, whose blocks follow different
+//!   rules and whose hashes repeat those of the attention group, so only one
+//!   group is modelled. Removals don't name a kind, so a group's kind is
+//!   learned from its stores.
+//! - Older vLLM that numbers groups but doesn't name kinds: group 0.
+//!
+//! Skipped events (other media such as CPU or storage offload tiers, other
+//! groups, stores with no block hashes, events that couldn't be decoded) are
+//! counted in [`Stats`], never fatal.
 
 use crate::vllm::{Batch, VllmEvent};
 use kvscope_core::ReplicaId;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// Group kinds that behave as a plain prefix cache.
+const PREFIX_KINDS: [&str; 2] = ["full_attention", "mla_attention"];
 
 /// Counters reported when the listener stops.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -25,7 +41,16 @@ pub struct Stats {
     pub missing: u64,
     pub skipped_medium: u64,
     pub skipped_group: u64,
+    /// Store events with no block hashes (Mamba groups send these).
+    pub skipped_no_hashes: u64,
     pub unknown_events: u64,
+    /// Events that couldn't be decoded, and the last reason.
+    pub malformed_events: u64,
+    pub last_malformed: Option<String>,
+    /// Each KV-cache group's kind, as vLLM named it.
+    pub group_kinds: BTreeMap<i64, String>,
+    /// The group being modelled, once known.
+    pub modelled_group: Option<i64>,
     /// Stored blocks whose hash also covers LoRA or extra keys; prompt
     /// lookup by tokens can't match these.
     pub extra_key_blocks: u64,
@@ -105,9 +130,14 @@ impl EngineStream {
                     block_size,
                     medium,
                     group_idx,
+                    kind,
                     has_extra_keys,
                 } => {
-                    if !self.in_model(medium.as_deref(), *group_idx) {
+                    if !self.in_model(medium.as_deref(), *group_idx, kind.as_deref()) {
+                        continue;
+                    }
+                    if hashes.is_empty() {
+                        self.stats.skipped_no_hashes += 1;
                         continue;
                     }
                     if *has_extra_keys {
@@ -123,7 +153,7 @@ impl EngineStream {
                     medium,
                     group_idx,
                 } => {
-                    if self.in_model(medium.as_deref(), *group_idx) {
+                    if self.in_model(medium.as_deref(), *group_idx, None) && !hashes.is_empty() {
                         out.push(json!({"kind": "block_removed", "t_us": t_us, "replica": r, "blocks": hashes}));
                     }
                 }
@@ -131,22 +161,52 @@ impl EngineStream {
                     out.push(json!({"kind": "all_blocks_cleared", "t_us": t_us, "replica": r}))
                 }
                 VllmEvent::Unknown(_) => self.stats.unknown_events += 1,
+                VllmEvent::Malformed(why) => self.note_malformed(why.clone()),
             }
         }
         self.stats.records += out.len() as u64;
         out
     }
 
-    fn in_model(&mut self, medium: Option<&str>, group: Option<i64>) -> bool {
+    /// Count an event or batch that couldn't be decoded.
+    pub fn note_malformed(&mut self, why: String) {
+        self.stats.malformed_events += 1;
+        self.stats.last_malformed = Some(why);
+    }
+
+    fn in_model(&mut self, medium: Option<&str>, group: Option<i64>, kind: Option<&str>) -> bool {
         if !matches!(medium, None | Some("GPU")) {
             self.stats.skipped_medium += 1;
-            false
-        } else if !matches!(group, None | Some(0)) {
-            self.stats.skipped_group += 1;
-            false
-        } else {
-            true
+            return false;
         }
+        let modelled = match group {
+            None => true,
+            Some(g) => {
+                if let Some(k) = kind {
+                    self.stats
+                        .group_kinds
+                        .entry(g)
+                        .or_insert_with(|| k.to_owned());
+                }
+                let st = &mut self.stats;
+                match st.modelled_group {
+                    Some(m) => g == m,
+                    None => match st.group_kinds.get(&g) {
+                        Some(k) if PREFIX_KINDS.contains(&k.as_str()) => {
+                            st.modelled_group = Some(g);
+                            true
+                        }
+                        Some(_) => false,
+                        // vLLM that doesn't name kinds at all: group 0.
+                        None => st.group_kinds.is_empty() && g == 0,
+                    },
+                }
+            }
+        };
+        if !modelled {
+            self.stats.skipped_group += 1;
+        }
+        modelled
     }
 }
 
@@ -170,8 +230,131 @@ mod tests {
             block_size: 2,
             medium: Some(medium.into()),
             group_idx: group,
+            kind: None,
             has_extra_keys: false,
         }
+    }
+
+    fn stored_kind(ids: &[u64], group: i64, kind: &str) -> VllmEvent {
+        let VllmEvent::Stored {
+            hashes,
+            parent,
+            token_ids,
+            block_size,
+            medium,
+            has_extra_keys,
+            ..
+        } = stored(ids, "GPU", None)
+        else {
+            unreachable!()
+        };
+        VllmEvent::Stored {
+            hashes,
+            parent,
+            token_ids,
+            block_size,
+            medium,
+            group_idx: Some(group),
+            kind: Some(kind.into()),
+            has_extra_keys,
+        }
+    }
+
+    fn removed(ids: &[u64], group: Option<i64>) -> VllmEvent {
+        VllmEvent::Removed {
+            hashes: ids.to_vec(),
+            medium: Some("GPU".into()),
+            group_idx: group,
+        }
+    }
+
+    #[test]
+    fn hybrid_model_uses_the_attention_group_only() {
+        // Kevin's Qwen3.5 run: three Mamba groups and one full-attention
+        // group, with the same hashes appearing in several groups, and
+        // Mamba stores that carry no hashes.
+        let mut s = EngineStream::new(0);
+        let no_hashes = VllmEvent::Stored {
+            hashes: vec![],
+            parent: None,
+            token_ids: vec![],
+            block_size: 0,
+            medium: Some("GPU".into()),
+            group_idx: Some(1),
+            kind: Some("mamba".into()),
+            has_extra_keys: false,
+        };
+        let recs = s.apply(
+            0,
+            &batch(
+                0.0,
+                vec![
+                    stored_kind(&[7], 0, "mamba"),
+                    no_hashes,
+                    stored_kind(&[7, 8], 3, "full_attention"),
+                    removed(&[7], Some(0)), // Mamba group's copy: not the prefix cache
+                    removed(&[8], Some(3)),
+                    stored_kind(&[9], 2, "mamba"),
+                ],
+            ),
+        );
+        let kinds: Vec<_> = recs
+            .iter()
+            .map(|r| (r["kind"].as_str().unwrap(), r["blocks"].clone()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("block_stored", json!([7, 8])),
+                ("block_removed", json!([8]))
+            ]
+        );
+        assert_eq!(s.stats.modelled_group, Some(3));
+        assert_eq!(
+            s.stats.skipped_no_hashes, 0,
+            "the hashless store is in group 1, skipped as a group first"
+        );
+        assert_eq!(s.stats.skipped_group, 4);
+        assert_eq!(
+            s.stats.group_kinds.get(&3).map(String::as_str),
+            Some("full_attention")
+        );
+    }
+
+    #[test]
+    fn hashless_and_malformed_events_are_counted_not_fatal() {
+        let mut s = EngineStream::new(0);
+        let recs = s.apply(
+            0,
+            &batch(
+                0.0,
+                vec![
+                    stored(&[], "GPU", None),
+                    VllmEvent::Malformed("event 1: bad".into()),
+                    stored(&[4], "GPU", None),
+                ],
+            ),
+        );
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            (s.stats.skipped_no_hashes, s.stats.malformed_events),
+            (1, 1)
+        );
+        assert_eq!(s.stats.last_malformed.as_deref(), Some("event 1: bad"));
+    }
+
+    #[test]
+    fn older_vllm_without_kinds_models_group_zero() {
+        let mut s = EngineStream::new(0);
+        let recs = s.apply(
+            0,
+            &batch(
+                0.0,
+                vec![stored(&[1], "GPU", Some(0)), stored(&[2], "GPU", Some(1))],
+            ),
+        );
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["blocks"], json!([1]));
     }
 
     #[test]

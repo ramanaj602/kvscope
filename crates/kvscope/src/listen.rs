@@ -11,7 +11,7 @@
 //! has from sequence 0, and whenever a live sequence number skips ahead.
 
 use crate::engine::{Arrival, EngineStream, Stats};
-use crate::vllm::{decode_message, decode_seq, END_SEQ};
+use crate::vllm::{decode_message, decode_seq, Batch, END_SEQ};
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use kvscope_core::ReplicaId;
@@ -65,11 +65,31 @@ async fn replay(endpoint: &str, from: u64, to: Option<u64>) -> Result<Vec<(u64, 
 }
 
 /// Decode and apply one message (live: frames 0..3; replayed: 1..4).
+/// A batch that can't be decoded is counted and skipped; only a failure to
+/// write the engine log stops the listener.
 fn handle(stream: &mut EngineStream, f: &[&[u8]], out: &mut impl Write) -> Result<()> {
-    let (seq, batch) = decode_message(f)?;
-    for rec in stream.apply(seq, &batch) {
-        serde_json::to_writer(&mut *out, &rec)?;
-        out.write_all(b"\n")?;
+    match decode_message(f) {
+        Ok((seq, batch)) => {
+            for rec in stream.apply(seq, &batch) {
+                serde_json::to_writer(&mut *out, &rec)?;
+                out.write_all(b"\n")?;
+            }
+        }
+        Err(e) => {
+            // Still count the sequence number, so it isn't reported as a gap.
+            if let Some(seq) = f.get(1).and_then(|b| decode_seq(b).ok()) {
+                stream.apply(
+                    seq,
+                    &Batch {
+                        ts: 0.0,
+                        events: Vec::new(),
+                        data_parallel_rank: None,
+                    },
+                );
+            }
+            eprintln!("kvscope: skipping a batch that could not be decoded: {e:#}");
+            stream.note_malformed(format!("{e:#}"));
+        }
     }
     Ok(())
 }
@@ -103,7 +123,11 @@ pub async fn listen(cfg: &ListenConfig, out: &mut impl Write) -> Result<Stats> {
             eprintln!("kvscope: skipping a message with {} frames", f.len());
             continue;
         }
-        let seq = decode_seq(f[1])?;
+        let Ok(seq) = decode_seq(f[1]) else {
+            eprintln!("kvscope: skipping a message with a bad sequence number");
+            stream.note_malformed("bad sequence number".into());
+            continue;
+        };
         // Fill what's missing before this message, if we can.
         let gap = match stream.check(seq) {
             Arrival::Gap { from, to } => Some((from, to)),

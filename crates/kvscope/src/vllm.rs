@@ -13,6 +13,13 @@
 //! element is that name, followed by the fields in declaration order. Both
 //! are accepted here.
 //!
+//! Hybrid models (attention plus Mamba layers, or sliding-window layers)
+//! have several KV-cache groups. Each event names its group (`group_idx`),
+//! and store events also name the group's kind (`kv_cache_spec_kind`, such
+//! as `full_attention` or `mamba`). Some events carry no block hashes at
+//! all. A single event that can't be decoded becomes
+//! [`VllmEvent::Malformed`] rather than failing its whole batch.
+//!
 //! Block hashes are either 32-byte SHA-256 values (the default) or, with
 //! `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES`, the low 64 bits of that value as
 //! an integer. [`block_id`] maps both to the same `u64`, so one block has
@@ -41,6 +48,8 @@ pub enum VllmEvent {
         block_size: u32,
         medium: Option<String>,
         group_idx: Option<i64>,
+        /// The group's kind (`full_attention`, `mamba`, ...), when vLLM sends it.
+        kind: Option<String>,
         /// LoRA or extra hash keys (multimodal, cache salt) are set, so the
         /// tokens alone don't identify these blocks.
         has_extra_keys: bool,
@@ -53,6 +62,8 @@ pub enum VllmEvent {
     Cleared,
     /// An event type this version of kvscope doesn't know.
     Unknown(String),
+    /// An event that couldn't be decoded, with the reason.
+    Malformed(String),
 }
 
 /// Map a vLLM block hash (bytes or int) to kvscope's `u64` block id: the
@@ -114,8 +125,11 @@ pub fn decode_batch(payload: &[u8]) -> Result<Batch> {
     let events = raw
         .iter()
         .enumerate()
-        .map(|(i, e)| decode_event(e).with_context(|| format!("event {i}")))
-        .collect::<Result<_>>()?;
+        .map(|(i, e)| {
+            decode_event(e)
+                .unwrap_or_else(|err| VllmEvent::Malformed(format!("event {i}: {err:#}")))
+        })
+        .collect();
     Ok(Batch {
         ts,
         events,
@@ -162,10 +176,12 @@ fn decode_event(v: &Value) -> Result<VllmEvent> {
         }
         other => bail!("event must be a map or array, got {other}"),
     };
+    // Some events (Mamba groups of hybrid models) come with no hashes.
     let hashes = |pos| -> Result<Vec<u64>> {
         match f.get("block_hashes", pos) {
             Some(Value::Array(a)) => a.iter().map(block_id).collect(),
-            _ => bail!("block_hashes missing"),
+            None => Ok(Vec::new()),
+            Some(other) => bail!("block_hashes must be an array, got {other}"),
         }
     };
     let medium = |pos| {
@@ -176,8 +192,9 @@ fn decode_event(v: &Value) -> Result<VllmEvent> {
     match tag {
         // Field order (array form): block_hashes, parent_block_hash,
         // token_ids, block_size, lora_id, medium, lora_name, extra_keys,
-        // group_idx, ...
+        // group_idx, kv_cache_spec_kind, ...
         "BlockStored" => {
+            let hashes = hashes(0)?;
             let token_ids = match f.get("token_ids", 2) {
                 Some(Value::Array(a)) => a
                     .iter()
@@ -187,24 +204,33 @@ fn decode_event(v: &Value) -> Result<VllmEvent> {
                             .ok_or_else(|| anyhow!("bad token id"))
                     })
                     .collect::<Result<_>>()?,
-                _ => bail!("token_ids missing"),
+                None => Vec::new(),
+                Some(other) => bail!("token_ids must be an array, got {other}"),
             };
-            let block_size = f
+            let block_size = match f
                 .get("block_size", 3)
                 .and_then(Value::as_u64)
                 .and_then(|x| u32::try_from(x).ok())
-                .ok_or_else(|| anyhow!("block_size missing"))?;
+            {
+                Some(b) => b,
+                None if hashes.is_empty() => 0,
+                None => bail!("block_size missing"),
+            };
             let extra = match f.get("extra_keys", 7) {
                 Some(Value::Array(a)) => a.iter().any(|x| !x.is_nil()),
                 _ => false,
             };
             Ok(VllmEvent::Stored {
-                hashes: hashes(0)?,
+                hashes,
                 parent: f.get("parent_block_hash", 1).map(block_id).transpose()?,
                 token_ids,
                 block_size,
                 medium: medium(5),
                 group_idx: f.get("group_idx", 8).and_then(Value::as_i64),
+                kind: f
+                    .get("kv_cache_spec_kind", 9)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 has_extra_keys: extra
                     || f.get("lora_name", 6).is_some()
                     || f.get("lora_id", 4).is_some(),
@@ -282,6 +308,44 @@ pub mod encode {
         ])
     }
 
+    /// `BlockStored` for one KV-cache group of a hybrid model.
+    pub fn stored_in_group(
+        ids: &[u64],
+        parent: Option<u64>,
+        tokens: &[u32],
+        block_size: u32,
+        group: i64,
+        kind: &str,
+    ) -> Value {
+        let Value::Map(mut m) = stored(ids, parent, tokens, block_size) else {
+            unreachable!()
+        };
+        m.push((Value::from("group_idx"), Value::from(group)));
+        m.push((Value::from("kv_cache_spec_kind"), Value::from(kind)));
+        Value::Map(m)
+    }
+
+    /// `BlockRemoved` for one group. Removals don't carry the group's kind.
+    pub fn removed_in_group(ids: &[u64], group: i64) -> Value {
+        let Value::Map(mut m) = removed(ids) else {
+            unreachable!()
+        };
+        m.push((Value::from("group_idx"), Value::from(group)));
+        Value::Map(m)
+    }
+
+    /// A Mamba-group store with no block hashes, as hybrid models send.
+    pub fn stored_without_hashes(group: i64) -> Value {
+        map(vec![
+            ("type", Value::from("BlockStored")),
+            ("block_hashes", Value::Nil),
+            ("parent_block_hash", Value::Nil),
+            ("medium", Value::from("GPU")),
+            ("group_idx", Value::from(group)),
+            ("kv_cache_spec_kind", Value::from("mamba")),
+        ])
+    }
+
     pub fn cleared() -> Value {
         map(vec![("type", Value::from("AllBlocksCleared"))])
     }
@@ -321,6 +385,7 @@ mod tests {
                     block_size: 2,
                     medium: Some("GPU".into()),
                     group_idx: None,
+                    kind: None,
                     has_extra_keys: false,
                 },
                 VllmEvent::Removed {
@@ -366,6 +431,37 @@ mod tests {
         assert!(
             matches!(&b.events[1], VllmEvent::Removed { hashes, medium: None, .. } if hashes == &[7])
         );
+    }
+
+    #[test]
+    fn hybrid_model_events_decode() {
+        let p = encode::batch(
+            0.0,
+            vec![
+                encode::stored_without_hashes(0),
+                encode::stored_in_group(&[9], None, &[1, 2], 2, 3, "full_attention"),
+                encode::removed_in_group(&[9], 3),
+            ],
+        );
+        let b = decode_batch(&p).unwrap();
+        assert!(
+            matches!(&b.events[0], VllmEvent::Stored { hashes, kind: Some(k), group_idx: Some(0), .. } if hashes.is_empty() && k == "mamba")
+        );
+        assert!(
+            matches!(&b.events[1], VllmEvent::Stored { kind: Some(k), group_idx: Some(3), .. } if k == "full_attention")
+        );
+        assert!(matches!(
+            &b.events[2],
+            VllmEvent::Removed {
+                group_idx: Some(3),
+                ..
+            }
+        ));
+        // One bad event is reported, not fatal to the batch.
+        let bad = encode::batch(0.0, vec![Value::from(7), encode::cleared()]);
+        let b = decode_batch(&bad).unwrap();
+        assert!(matches!(&b.events[0], VllmEvent::Malformed(m) if m.starts_with("event 0")));
+        assert_eq!(b.events[1], VllmEvent::Cleared);
     }
 
     #[test]

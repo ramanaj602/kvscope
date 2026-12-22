@@ -93,9 +93,14 @@ machines with synchronized clocks.
 
 ### What the vLLM listener models
 
-kvscope models one prefix cache per replica: GPU blocks of KV-cache group 0.
-Events about other tiers (CPU or storage offload) and other groups (hybrid
-models) are skipped and counted. Prompts are matched to blocks by their
+kvscope models one prefix cache per replica: the GPU blocks of one
+KV-cache group. For a hybrid model (attention plus Mamba or sliding-window
+layers), vLLM reports several groups and names each one's kind; kvscope
+models the first `full_attention` (or `mla_attention`) group and skips the
+rest, whose hashes repeat the attention group's. Events about other tiers
+(CPU or storage offload), stores with no block hashes, and events that can't
+be decoded are skipped and counted, never fatal. The listener's summary
+shows each group's kind and which one it modelled. Prompts are matched to blocks by their
 tokens, so models whose block hashes also cover LoRA adapters, images or a
 cache salt aren't supported yet; the listener counts such blocks.
 
