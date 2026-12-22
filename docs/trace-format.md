@@ -54,3 +54,46 @@ unchanged.
 Engine events are lenient on purpose, because engines can report a block
 twice: storing a block a replica already holds, or removing one it doesn't,
 is a no-op.
+
+## Engine logs and harness logs
+
+A trace is usually assembled by `kvscope merge` from two kinds of input,
+both JSON Lines.
+
+### Engine logs
+
+Written by `kvscope listen-vllm`, one per replica. Each record is a trace
+event (`block_stored`, `block_removed`, `all_blocks_cleared`). Stores also
+carry the fields merge needs to match prompts to blocks:
+
+| Field | Meaning |
+|---|---|
+| `parent` | Hash of the block before the first stored block, or `null` at the start of a prompt |
+| `token_ids` | Token ids of all the stored blocks, concatenated |
+| `block_size` | Tokens per block |
+
+Trace readers ignore these extra fields, so an engine log is also a valid
+trace of engine events.
+
+Block hashes are 64-bit: the low 8 bytes of vLLM's hash, read big-endian.
+This is what vLLM itself publishes when it is set to integer hashes, so the
+same block has the same id whichever mode vLLM uses, and on every replica.
+
+### Harness logs
+
+Written by the agent harness. They hold `tool_start` and `tool_end` events
+as in a trace, and `prompt` records in place of requests:
+
+```json
+{"kind":"prompt","t_us":3000000,"session":7,"replica":0,"token_ids":[101,2023,2003]}
+```
+
+| Field | Meaning |
+|---|---|
+| `session`, `replica` | As in a trace |
+| `token_ids` | The whole prompt, tokenized with the model's tokenizer |
+| `block_size` | Optional. If absent, merge uses the replica's block size from its stores, then `--block-size` |
+
+Merge turns each prompt into a `request`. Block `i` of the prompt is the
+stored block whose parent is block `i - 1` and whose tokens match. A block
+never stored gets a fresh id, and so does every block after it.

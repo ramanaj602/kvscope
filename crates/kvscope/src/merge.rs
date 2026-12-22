@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `kvscope merge`: engine logs + harness logs → one trace.
+//!
+//! Inputs are JSON Lines. Engine logs come from `kvscope listen-vllm`, one
+//! per replica. Harness logs come from the agent harness and hold
+//! `tool_start`, `tool_end` and `prompt` records:
+//!
+//! ```json
+//! {"kind":"prompt","t_us":2100,"session":7,"replica":0,"token_ids":[101,2023,...]}
+//! ```
+//!
+//! A prompt carries token ids, not block hashes. Merge turns it into a
+//! `request` by walking the blocks stored so far: block `i` of the prompt is
+//! the stored block whose parent is block `i - 1` and whose tokens are the
+//! prompt's `i`-th chunk. This mirrors how vLLM chains block hashes, without
+//! recomputing them. A chunk never stored gets a fresh id, which the
+//! classifier reports as `cold`; every block after it does too, since its
+//! parent is new. Tokens past the last full block are the request's tail.
+//!
+//! Records are ordered by `t_us`; records with equal times keep the order
+//! of the files on the command line and of lines within each file.
+
+use anyhow::{bail, Context, Result};
+use kvscope_core::{BlockHash, Event, ReplicaId, SessionId};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::io::BufRead;
+
+/// Counters for the merge summary.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MergeStats {
+    pub records: u64,
+    pub prompts: u64,
+    /// Prompt blocks matched to a stored block.
+    pub matched_blocks: u64,
+    /// Prompt blocks never stored before (fresh ids, reported as cold).
+    pub new_blocks: u64,
+    /// `block_stored` records whose tokens didn't divide into its blocks.
+    pub unchained_stores: u64,
+}
+
+/// The input records merge understands. Trace events pass through.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Input {
+    BlockStored {
+        t_us: u64,
+        replica: ReplicaId,
+        blocks: Vec<BlockHash>,
+        #[serde(default)]
+        parent: Option<BlockHash>,
+        #[serde(default)]
+        token_ids: Vec<u32>,
+        #[serde(default)]
+        block_size: Option<u32>,
+    },
+    Prompt {
+        t_us: u64,
+        session: SessionId,
+        replica: ReplicaId,
+        token_ids: Vec<u32>,
+        #[serde(default)]
+        block_size: Option<u32>,
+    },
+    #[serde(untagged)]
+    Other(Event),
+}
+
+impl Input {
+    fn t_us(&self) -> u64 {
+        match self {
+            Input::BlockStored { t_us, .. } | Input::Prompt { t_us, .. } => *t_us,
+            Input::Other(e) => e.t_us(),
+        }
+    }
+}
+
+/// Read one JSON Lines input.
+fn read_inputs(r: impl BufRead, name: &str) -> Result<Vec<Input>> {
+    let mut out = Vec::new();
+    for (i, line) in r.lines().enumerate() {
+        let line = line.with_context(|| format!("reading {name}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        out.push(
+            serde_json::from_str(&line)
+                .with_context(|| format!("{name}:{}: not a kvscope record", i + 1))?,
+        );
+    }
+    Ok(out)
+}
+
+/// Prompt-token → block-id lookup, built from stored blocks.
+#[derive(Debug, Default)]
+pub struct BlockChain {
+    children: HashMap<(Option<BlockHash>, Vec<u32>), BlockHash>,
+    /// Block size seen in each replica's stores.
+    block_size: HashMap<ReplicaId, u32>,
+}
+
+impl BlockChain {
+    /// Learn the chain of blocks in one store. Returns false if the tokens
+    /// don't divide evenly into the blocks.
+    pub fn learn(
+        &mut self,
+        replica: ReplicaId,
+        blocks: &[BlockHash],
+        parent: Option<BlockHash>,
+        tokens: &[u32],
+        bs: u32,
+    ) -> bool {
+        let n = bs as usize;
+        if n == 0 || tokens.len() != blocks.len() * n {
+            return false;
+        }
+        self.block_size.insert(replica, bs);
+        let mut p = parent;
+        for (b, chunk) in blocks.iter().zip(tokens.chunks(n)) {
+            self.children.insert((p, chunk.to_vec()), *b);
+            p = Some(*b);
+        }
+        true
+    }
+
+    /// Block ids for a prompt, the tail length, and how many blocks matched.
+    pub fn resolve(&self, tokens: &[u32], bs: u32) -> (Vec<BlockHash>, u32, usize) {
+        let n = bs as usize;
+        let full = tokens.len() / n;
+        let mut out = Vec::with_capacity(full);
+        let mut parent = None;
+        let mut matched = 0;
+        let mut known = true;
+        for chunk in tokens.chunks_exact(n) {
+            let id = match known
+                .then(|| self.children.get(&(parent, chunk.to_vec())))
+                .flatten()
+            {
+                Some(&id) => {
+                    matched += 1;
+                    id
+                }
+                None => {
+                    known = false;
+                    fresh_id(parent, chunk)
+                }
+            };
+            out.push(id);
+            parent = Some(id);
+        }
+        (out, (tokens.len() % n) as u32, matched)
+    }
+}
+
+/// A deterministic id for a block nobody stored (FNV-1a over parent and
+/// tokens). Deterministic so repeated merges give identical traces.
+fn fresh_id(parent: Option<BlockHash>, tokens: &[u32]) -> BlockHash {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: u8| {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for b in parent.unwrap_or(u64::MAX).to_le_bytes() {
+        eat(b);
+    }
+    for t in tokens {
+        for b in t.to_le_bytes() {
+            eat(b);
+        }
+    }
+    h
+}
+
+/// Merge named inputs into one time-ordered trace.
+pub fn merge(
+    inputs: Vec<(String, Box<dyn BufRead>)>,
+    default_block_size: u32,
+) -> Result<(Vec<Event>, MergeStats)> {
+    let mut all: Vec<(u64, usize, usize, Input)> = Vec::new();
+    for (f, (name, r)) in inputs.into_iter().enumerate() {
+        for (l, rec) in read_inputs(r, &name)?.into_iter().enumerate() {
+            all.push((rec.t_us(), f, l, rec));
+        }
+    }
+    all.sort_by_key(|&(t, f, l, _)| (t, f, l));
+
+    let mut chain = BlockChain::default();
+    let mut stats = MergeStats::default();
+    let mut out = Vec::with_capacity(all.len());
+    for (_, _, _, rec) in all {
+        stats.records += 1;
+        out.push(match rec {
+            Input::BlockStored {
+                t_us,
+                replica,
+                blocks,
+                parent,
+                token_ids,
+                block_size,
+            } => {
+                if let Some(bs) = block_size {
+                    if !chain.learn(replica, &blocks, parent, &token_ids, bs) {
+                        stats.unchained_stores += 1;
+                    }
+                }
+                Event::BlockStored {
+                    t_us,
+                    replica,
+                    blocks,
+                }
+            }
+            Input::Prompt {
+                t_us,
+                session,
+                replica,
+                token_ids,
+                block_size,
+            } => {
+                let bs = block_size
+                    .or_else(|| chain.block_size.get(&replica).copied())
+                    .unwrap_or(default_block_size);
+                if bs == 0 {
+                    bail!("prompt at t_us={t_us}: block size is 0");
+                }
+                let (blocks, tail_tokens, matched) = chain.resolve(&token_ids, bs);
+                stats.prompts += 1;
+                stats.matched_blocks += matched as u64;
+                stats.new_blocks += (blocks.len() - matched) as u64;
+                Event::Request {
+                    t_us,
+                    session,
+                    replica,
+                    blocks,
+                    block_size: bs,
+                    tail_tokens,
+                }
+            }
+            Input::Other(e) => e,
+        });
+    }
+    Ok((out, stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(name: &str, text: &str) -> (String, Box<dyn BufRead>) {
+        (
+            name.to_owned(),
+            Box::new(std::io::Cursor::new(text.to_owned().into_bytes())),
+        )
+    }
+
+    #[test]
+    fn prompts_map_to_stored_blocks() {
+        let engine = r#"
+{"kind":"block_stored","t_us":10,"replica":0,"blocks":[100,101],"parent":null,"token_ids":[1,2,3,4],"block_size":2}
+{"kind":"block_removed","t_us":30,"replica":0,"blocks":[101]}
+"#;
+        let harness = r#"
+{"kind":"tool_start","t_us":20,"session":7}
+{"kind":"tool_end","t_us":40,"session":7}
+{"kind":"prompt","t_us":50,"session":7,"replica":0,"token_ids":[1,2,3,4,5,6,9]}
+"#;
+        let (events, stats) = merge(vec![input("e", engine), input("h", harness)], 16).unwrap();
+        assert_eq!(events.len(), 5);
+        let Event::Request {
+            blocks,
+            block_size,
+            tail_tokens,
+            ..
+        } = &events[4]
+        else {
+            panic!()
+        };
+        assert_eq!(*block_size, 2, "taken from the replica's stores");
+        assert_eq!(&blocks[..2], &[100, 101]);
+        assert_eq!(*tail_tokens, 1);
+        assert_eq!((stats.matched_blocks, stats.new_blocks), (2, 1));
+
+        // End to end with the classifier: block 100 is a hit, 101 was
+        // evicted during session 7's tool call, the third block is new.
+        let mut c = kvscope_core::Classifier::new();
+        let r = events
+            .iter()
+            .filter_map(|e| c.observe(e).unwrap())
+            .next()
+            .unwrap();
+        assert_eq!(r.hit_tokens, 2);
+        assert_eq!(r.computed_for(kvscope_core::Cause::ToolPause), 2);
+        assert_eq!(r.computed_for(kvscope_core::Cause::Cold), 3);
+    }
+
+    #[test]
+    fn a_new_block_breaks_the_chain() {
+        let mut c = BlockChain::default();
+        assert!(c.learn(0, &[1, 2], None, &[5, 5, 6, 6], 2));
+        // Second chunk differs, so the third can't be block 2's child even
+        // though block 2's tokens follow.
+        let (b, tail, matched) = c.resolve(&[5, 5, 9, 9, 6, 6], 2);
+        assert_eq!(b[0], 1);
+        assert_ne!(b[2], 2);
+        assert_eq!((tail, matched), (0, 1));
+        // Same parent and tokens always give the same fresh id.
+        assert_eq!(c.resolve(&[5, 5, 9, 9], 2).0, b[..2]);
+        assert!(
+            !c.learn(0, &[1], None, &[1, 2, 3], 2),
+            "tokens must divide into blocks"
+        );
+    }
+
+    #[test]
+    fn equal_times_keep_input_order_and_bad_lines_are_named() {
+        let a = r#"{"kind":"tool_start","t_us":5,"session":1}"#;
+        let b = r#"{"kind":"block_removed","t_us":5,"replica":0,"blocks":[1]}"#;
+        let (e, _) = merge(vec![input("a", a), input("b", b)], 16).unwrap();
+        assert!(matches!(e[0], Event::ToolStart { .. }));
+        let err = merge(vec![input("bad.jsonl", "{\"kind\":\"nope\"}")], 16).unwrap_err();
+        assert!(format!("{err:#}").contains("bad.jsonl:1"));
+    }
+}

@@ -43,12 +43,20 @@ jobs:
         run: cargo run --release -p mrmw-ring --example shm_demo
 
   msrv:
-    name: minimum supported Rust (1.80)
+    name: minimum supported Rust (1.80, libraries)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.80
-      - run: cargo build --workspace --all-features
+      # The libraries (mrmw-ring, kvscope-core) promise Rust 1.80. The kvscope
+      # command needs 1.89 (its networking dependencies do), so it is left out
+      # of the workspace here, and the lock file is re-resolved for 1.80.
+      - name: Build the libraries with Rust 1.80
+        run: |
+          sed -i 's|, "crates/kvscope"]|]|' Cargo.toml
+          rm Cargo.lock
+          cargo +1.80 generate-lockfile
+          cargo +1.80 build -p mrmw-ring -p kvscope-core --all-features
 
   miri:
     name: Miri (formal data-race and UB check)

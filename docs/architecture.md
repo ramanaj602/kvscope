@@ -1,10 +1,9 @@
 # Architecture
 
 ```
- agent harness ──tool_start / tool_end──┐
-                                        ├──► event log ──► kvscope-core ──► report
- vLLM replicas ──KV-cache events───────┘   (mrmw-ring)     (classifier)
-                 + requests
+ agent harness ──tool_start / tool_end / prompts──► harness log ──┐
+                                                                  ├─► kvscope merge ─► trace ─► kvscope analyze ─► report
+ vLLM replicas ──ZMQ──► kvscope listen-vllm ──► engine logs ──────┘                    (kvscope-core classifier)
 ```
 
 | Part | Crate or directory | Status |
@@ -12,9 +11,9 @@
 | Shared-memory event log | [`crates/mrmw-ring`](../crates/mrmw-ring) | Done. Lock-free multi-writer ring; checked with Miri, Loom and stress tests on x86 and ARM |
 | Event model and classifier | [`crates/kvscope-core`](../crates/kvscope-core) | Done. Trace format, streaming classifier, naive reference, property tests |
 | Lean model and proofs | [`proofs/`](../proofs) | Done. Four properties proved; the compiled model agrees with the Rust classifier on random traces |
-| vLLM event adapter | `crates/kvscope` | Not yet written |
-| Agent harness adapter | `harness/` | Not yet written |
-| Command-line tool (record, analyze, report) | `crates/kvscope` | Not yet written |
+| vLLM listener | [`crates/kvscope`](../crates/kvscope) (`listen-vllm`) | Done. Decodes vLLM's ZMQ event stream (both event encodings), fills gaps by replay; tested against a fake vLLM, not yet against a real one |
+| Merge and analyze | [`crates/kvscope`](../crates/kvscope) (`merge`, `analyze`) | Done |
+| Agent harness | `harness/` | Not yet written |
 
 ## Event flow
 
@@ -29,6 +28,12 @@
 
 A recorded run is the same events written to a [trace file](trace-format.md),
 so analysis can be repeated offline.
+
+In v0.1.0, runs are recorded this way only: each listener writes an engine
+log, the harness writes a harness log, and `kvscope merge` combines them
+into one trace. Live analysis through the shared-memory ring comes later.
+The ring stores fixed-size records, and vLLM's events carry variable-length
+block lists, so they need a framing format first.
 
 ## Why a shared-memory ring
 

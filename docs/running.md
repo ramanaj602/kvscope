@@ -2,7 +2,8 @@
 
 ## Requirements
 
-- Rust 1.80 or newer (`rustup` recommended)
+- Rust 1.89 or newer for the `kvscope` command (`rustup` recommended). The
+  libraries alone (`mrmw-ring`, `kvscope-core`) build with Rust 1.80.
 - Linux or macOS. The shared-memory event log uses POSIX `shm_open`.
 - For recorded runs (from v0.1.0): an NVIDIA GPU machine running vLLM.
 
@@ -24,9 +25,9 @@ memory:
 cargo run --release -p mrmw-ring --example shm_demo
 ```
 
-## Classify a trace (library)
+## Classify a trace from Rust
 
-Until the command-line tool lands, `kvscope-core` is used as a library:
+`kvscope-core` can also be used as a library:
 
 ```rust
 use kvscope_core::{read_trace, Classifier, Summary};
@@ -44,15 +45,81 @@ println!("{summary:?}");
 
 ## Record a run
 
-> **Not yet written.** At v0.1.0 this section will cover starting vLLM with
-> KV-cache events enabled, starting the agent harness, recording a trace,
-> and the hardware and models used for the published results.
+A run is recorded as separate logs, then merged into one trace:
+
+1. **Start vLLM with KV-cache events on.** No code change is needed in vLLM,
+   only its event publisher configuration:
+
+   ```sh
+   vllm serve <model> --kv-events-config \
+     '{"enable_kv_cache_events": true, "publisher": "zmq",
+       "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://*:5558"}'
+   ```
+
+   The replay endpoint lets kvscope recover events it missed, including those
+   published before it connected (as many as vLLM's `buffer_steps` keeps).
+
+2. **Start one listener per replica.**
+
+   ```sh
+   cargo build --release -p kvscope
+   target/release/kvscope listen-vllm --replica 0 \
+     --endpoint tcp://gpu-host:5557 --replay tcp://gpu-host:5558 \
+     --out engine-0.jsonl
+   ```
+
+   It runs until Ctrl-C (or `--idle-exit-secs N`) and then prints what it
+   saw, including any batches it could not recover.
+
+3. **Run the agents** with the harness writing a [harness log](trace-format.md#harness-logs):
+   tool starts and ends, and each prompt's token ids.
+
+   > **Not yet written.** The agent harness and the hardware and models used
+   > for the published results.
+
+4. **Merge** the engine logs and the harness log into one trace:
+
+   ```sh
+   target/release/kvscope merge --out run.jsonl engine-0.jsonl harness.jsonl
+   ```
+
+   Merge orders records by time and turns each prompt into a `request` by
+   matching its tokens, block by block, against the blocks vLLM reported
+   storing.
+
+The engine logs and the harness log are time-aligned by their timestamps,
+so the listener and the harness should run on the same machine, or on
+machines with synchronized clocks.
+
+### What the vLLM listener models
+
+kvscope models one prefix cache per replica: GPU blocks of KV-cache group 0.
+Events about other tiers (CPU or storage offload) and other groups (hybrid
+models) are skipped and counted. Prompts are matched to blocks by their
+tokens, so models whose block hashes also cover LoRA adapters, images or a
+cache salt aren't supported yet; the listener counts such blocks.
 
 ## Analyze and report
 
-> **Not yet written.** At v0.1.0 this section will cover the `kvscope` command:
-> analyzing a trace, the per-cause report, and per-session and per-replica
-> breakdowns.
+```sh
+target/release/kvscope analyze run.jsonl --per-session
+```
+
+```text
+requests                   1
+prompt tokens              5
+  cache hits               2   40.0% of prompt
+  computed                 3   60.0% of prompt
+    cold                   1   33.3% of computed
+    wrong_replica          0    0.0% of computed
+    tool_pause             2   66.7% of computed
+    capacity               0    0.0% of computed
+
+session     requests    hit tokens  cold  wrong_replica  tool_pause  capacity
+7                  1             2     1              0           2         0
+```
+
+`--json` prints the same numbers, total and per session, as JSON.
 
 ## Reproduce the published results
 

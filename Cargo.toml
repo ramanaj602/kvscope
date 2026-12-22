@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mrmw-ring", "crates/kvscope-core"]
+members = ["crates/mrmw-ring", "crates/kvscope-core", "crates/kvscope"]
 
 [workspace.package]
 edition = "2021"

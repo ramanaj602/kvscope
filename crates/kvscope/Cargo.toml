@@ -1,0 +1,22 @@
+[package]
+name = "kvscope"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+description = "Record vLLM KV-cache events and agent tool calls, and report why prompt tokens were recomputed"
+
+[dependencies]
+kvscope-core = { path = "../kvscope-core" }
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+rmpv = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "io-util", "fs"] }
+zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "tcp-transport", "ipc-transport"] }
+
+[lints]
+workspace = true
