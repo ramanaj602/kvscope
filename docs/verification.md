@@ -103,9 +103,10 @@ proves, for every history and every request:
 | Theorem | Statement |
 |---|---|
 | `classifyBlocks_length` | Exactly one outcome per block: a hit, or computed with one cause |
-| `request_conservation` | Hit tokens plus computed tokens of all four causes equal blocks × block size + tail |
+| `request_conservation` | Hit tokens plus computed tokens of all five causes equal blocks × block size + tail |
 | `hits_are_prefix` | No hit comes after a computed block |
-| `toolPause_sound` | A `tool_pause` outcome means some block of the request was evicted, from a replica that held it, by an event while that session was in a tool call |
+| `pause_sound` | For either kind of pause: a pause outcome means some block of the request was evicted, from a replica that held it, by an event while that session was in that kind of pause |
+| `toolPause_sound`, `userWait_sound` | `pause_sound` for tool calls and for user waits (`user_wait` was added after research on public agent traces; see [classification](classification.md#why-user_wait-exists)) |
 
 CI prints the axioms each theorem depends on and fails on `sorryAx`. They
 use only `propext` and `Quot.sound`, Lean's standard axioms.

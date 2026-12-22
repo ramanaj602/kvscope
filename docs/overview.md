@@ -33,6 +33,7 @@ and gives every computed token exactly one cause:
 | `cold` | Never cached anywhere: new content | Nothing to fix |
 | `wrong_replica` | Cached right now, but on another replica | Session-aware routing |
 | `tool_pause` | Evicted while this session was waiting on a tool call | Protecting paused sessions' cache |
+| `user_wait` | Evicted while this session was waiting on its user | Offloading idle sessions to CPU memory or SSD |
 | `capacity` | Evicted under general memory pressure | More memory, or a cheaper tier such as SSD |
 
 The exact rules are in [How tokens are classified](classification.md).

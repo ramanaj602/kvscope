@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! One small hand-written scenario per rule, plus trace I/O and errors.
 
-use kvscope_core::{read_trace, write_trace, Cause, Classifier, Event, RequestReport, TraceError};
+use kvscope_core::{
+    read_trace, write_trace, Cause, Classifier, Event, PauseKind, RequestReport, TraceError,
+};
 
 const BS: u32 = 16;
 
@@ -29,6 +31,20 @@ fn req(t: u64, s: u64, r: u32, b: &[u64], tail: u32) -> Event {
         tail_tokens: tail,
     }
 }
+fn user_wait(t: u64, s: u64, start: bool) -> Event {
+    if start {
+        Event::UserWaitStart {
+            t_us: t,
+            session: s,
+        }
+    } else {
+        Event::UserWaitEnd {
+            t_us: t,
+            session: s,
+        }
+    }
+}
+
 fn tool(t: u64, s: u64, start: bool) -> Event {
     if start {
         Event::ToolStart {
@@ -194,6 +210,75 @@ fn documented_example_parses() {
     assert_eq!(events.len(), 4);
 }
 
+// user_wait was added after research on public agent traces showed that
+// waits for the user are the longest pauses in real agent workloads (see
+// `Cause::UserWait` and docs/classification.md).
+
+#[test]
+fn evicted_while_waiting_on_the_user_is_user_wait() {
+    let r = last_report(&[
+        stored(0, 0, &[1]),
+        user_wait(10, 7, true),
+        removed(15, 0, &[1]),
+        user_wait(20, 7, false),
+        req(21, 7, 0, &[1], 0),
+    ]);
+    assert_eq!(tokens(&r, Cause::UserWait), 16);
+    assert_eq!(tokens(&r, Cause::ToolPause), 0);
+}
+
+#[test]
+fn another_sessions_user_wait_is_capacity() {
+    let r = last_report(&[
+        stored(0, 0, &[1]),
+        user_wait(10, 8, true),
+        removed(15, 0, &[1]),
+        req(21, 7, 0, &[1], 0),
+    ]);
+    assert_eq!(tokens(&r, Cause::Capacity), 16);
+}
+
+#[test]
+fn a_tool_call_after_a_user_wait_is_told_apart() {
+    // Block 1 evicted while waiting on the user, block 2 later during a
+    // tool call. Each missed block takes its own cause (only blocks still
+    // cached after a miss inherit the first miss's cause), so one request
+    // reports both kinds of pause.
+    let events = [
+        stored(0, 0, &[1, 2]),
+        user_wait(1, 7, true),
+        removed(2, 0, &[1]),
+        user_wait(3, 7, false),
+        tool(4, 7, true),
+        removed(5, 0, &[2]),
+        tool(6, 7, false),
+    ];
+    let both = last_report(&[&events[..], &[req(7, 7, 0, &[1, 2], 0)]].concat());
+    assert_eq!(tokens(&both, Cause::UserWait), 16);
+    assert_eq!(tokens(&both, Cause::ToolPause), 16);
+    let second = last_report(&[&events[..], &[req(7, 7, 0, &[2], 0)]].concat());
+    assert_eq!(tokens(&second, Cause::ToolPause), 16);
+}
+
+#[test]
+fn pauses_do_not_overlap() {
+    let mut c = Classifier::new();
+    c.observe(&tool(0, 7, true)).unwrap();
+    assert!(matches!(
+        c.observe(&user_wait(1, 7, true)),
+        Err(TraceError::NestedPause { .. })
+    ));
+    assert!(matches!(
+        c.observe(&user_wait(1, 7, false)),
+        Err(TraceError::UnmatchedPauseEnd {
+            kind: PauseKind::User,
+            ..
+        })
+    ));
+    c.observe(&tool(2, 7, false)).unwrap();
+    c.observe(&user_wait(3, 7, true)).unwrap();
+}
+
 #[test]
 fn bad_traces_are_rejected_without_changing_state() {
     let mut c = Classifier::new();
@@ -204,11 +289,11 @@ fn bad_traces_are_rejected_without_changing_state() {
     ));
     assert!(matches!(
         c.observe(&tool(6, 7, true)),
-        Err(TraceError::NestedToolStart { .. })
+        Err(TraceError::NestedPause { .. })
     ));
     assert!(matches!(
         c.observe(&tool(6, 8, false)),
-        Err(TraceError::UnmatchedToolEnd { .. })
+        Err(TraceError::UnmatchedPauseEnd { .. })
     ));
     assert!(matches!(
         c.observe(&req(6, 7, 0, &[1], 16)),

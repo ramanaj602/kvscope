@@ -6,7 +6,7 @@ import KvScope
 Reads a kvscope trace (JSON Lines) on stdin and prints one line per request,
 computed by the Lean model:
 
-    {"index":3,"hit_tokens":16,"computed":[cold,wrong_replica,tool_pause,capacity]}
+    {"index":3,"hit_tokens":16,"computed":[cold,wrong_replica,tool_pause,user_wait,capacity]}
 
 `scripts/lean-diffcheck.sh` compares this with the Rust classifier's output.
 -/
@@ -26,6 +26,8 @@ def parseEvent (line : String) : Except String Event := do
   | "all_blocks_cleared" => return .cleared (← j.getObjValAs? Nat "replica")
   | "tool_start" => return .toolStart (← j.getObjValAs? Nat "session")
   | "tool_end" => return .toolEnd (← j.getObjValAs? Nat "session")
+  | "user_wait_start" => return .userWaitStart (← j.getObjValAs? Nat "session")
+  | "user_wait_end" => return .userWaitEnd (← j.getObjValAs? Nat "session")
   | "request" =>
     let tail := (j.getObjValAs? Nat "tail_tokens").toOption.getD 0
     return .request (← j.getObjValAs? Nat "session") (← j.getObjValAs? Nat "replica")
@@ -51,6 +53,6 @@ def main : IO UInt32 := do
   for i in [0:h.length] do
     match classifyAt h i with
     | some rep =>
-      IO.println s!"\{\"index\":{i},\"hit_tokens\":{rep.hits},\"computed\":[{rep.computed .cold},{rep.computed .wrongReplica},{rep.computed .toolPause},{rep.computed .capacity}]}"
+      IO.println s!"\{\"index\":{i},\"hit_tokens\":{rep.hits},\"computed\":[{rep.computed .cold},{rep.computed .wrongReplica},{rep.computed .toolPause},{rep.computed .userWait},{rep.computed .capacity}]}"
     | none => pure ()
   return 0

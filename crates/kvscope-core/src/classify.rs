@@ -2,7 +2,7 @@
 //! The streaming classifier.
 
 use crate::event::{BlockHash, Event, ReplicaId, SessionId, TraceError};
-use crate::Cause;
+use crate::{Cause, PauseKind};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -17,7 +17,7 @@ pub struct RequestReport {
     /// Tokens served from the prefix cache.
     pub hit_tokens: u64,
     /// Computed tokens per cause, indexed by [`Cause::index`].
-    pub computed: [u64; 4],
+    pub computed: [u64; Cause::COUNT],
     /// The partial last block: engines never cache it, so it is always
     /// computed. Already included in `computed` as `cold`; reported on its
     /// own because with large blocks it can be a big share of `cold`.
@@ -46,7 +46,7 @@ impl RequestReport {
 pub struct Summary {
     pub requests: u64,
     pub hit_tokens: u64,
-    pub computed: [u64; 4],
+    pub computed: [u64; Cause::COUNT],
     /// Uncacheable tail tokens, a part of `cold` (see [`RequestReport::tail_tokens`]).
     pub tail_tokens: u64,
 }
@@ -72,11 +72,19 @@ impl Summary {
 /// Engine events are applied leniently, since engines can report a block
 /// twice or remove one they no longer hold: storing a block already held is
 /// a no-op, and removing one not held is a no-op (and is not an eviction).
-/// Harness events are strict: tool calls may not nest per session, and
-/// every `ToolEnd` needs a `ToolStart`.
+/// Harness events are strict: a session is in at most one pause at a time
+/// (a tool call or a user wait), and every end needs a start of the same
+/// kind.
 ///
 /// Cost: O(1) expected per block per event, plus O(log p) per computed
 /// block for a session with `p` past pauses.
+#[derive(Debug, Clone, Copy)]
+struct Pause {
+    start: usize,
+    end: Option<usize>,
+    kind: PauseKind,
+}
+
 #[derive(Debug, Default)]
 pub struct Classifier {
     index: usize,
@@ -89,8 +97,10 @@ pub struct Classifier {
     ever_stored: HashSet<BlockHash>,
     /// Event index of each block's most recent removal from any replica.
     last_removed: HashMap<BlockHash, usize>,
-    /// Each session's pauses as [start, end) event-index intervals, in order.
-    pauses: HashMap<SessionId, Vec<(usize, Option<usize>)>>,
+    /// Each session's pauses as [start, end) event-index intervals, in
+    /// order, with their kind. User waits were added after research on
+    /// public agent traces (see `Cause::UserWait`).
+    pauses: HashMap<SessionId, Vec<Pause>>,
 }
 
 impl Classifier {
@@ -111,16 +121,30 @@ impl Classifier {
         }
         // Validate before mutating, so an error leaves the state unchanged.
         match e {
-            Event::ToolStart { session, .. } if self.in_pause(*session) => {
-                return Err(TraceError::NestedToolStart {
+            Event::ToolStart { session, .. } | Event::UserWaitStart { session, .. }
+                if self.open_pause(*session).is_some() =>
+            {
+                return Err(TraceError::NestedPause {
                     index,
                     session: *session,
                 });
             }
-            Event::ToolEnd { session, .. } if !self.in_pause(*session) => {
-                return Err(TraceError::UnmatchedToolEnd {
+            Event::ToolEnd { session, .. }
+                if self.open_pause(*session) != Some(PauseKind::Tool) =>
+            {
+                return Err(TraceError::UnmatchedPauseEnd {
                     index,
                     session: *session,
+                    kind: PauseKind::Tool,
+                });
+            }
+            Event::UserWaitEnd { session, .. }
+                if self.open_pause(*session) != Some(PauseKind::User) =>
+            {
+                return Err(TraceError::UnmatchedPauseEnd {
+                    index,
+                    session: *session,
+                    kind: PauseKind::User,
                 });
             }
             Event::Request {
@@ -163,13 +187,22 @@ impl Classifier {
                 }
                 None
             }
-            Event::ToolStart { session, .. } => {
-                self.pauses.entry(*session).or_default().push((index, None));
+            Event::ToolStart { session, .. } | Event::UserWaitStart { session, .. } => {
+                let kind = if matches!(e, Event::ToolStart { .. }) {
+                    PauseKind::Tool
+                } else {
+                    PauseKind::User
+                };
+                self.pauses.entry(*session).or_default().push(Pause {
+                    start: index,
+                    end: None,
+                    kind,
+                });
                 None
             }
-            Event::ToolEnd { session, .. } => {
+            Event::ToolEnd { session, .. } | Event::UserWaitEnd { session, .. } => {
                 if let Some(last) = self.pauses.get_mut(session).and_then(|v| v.last_mut()) {
-                    last.1 = Some(index);
+                    last.end = Some(index);
                 }
                 None
             }
@@ -193,8 +226,14 @@ impl Classifier {
         Ok(report)
     }
 
-    fn in_pause(&self, s: SessionId) -> bool {
-        matches!(self.pauses.get(&s).and_then(|v| v.last()), Some((_, None)))
+    /// The kind of pause `s` is in right now, if any.
+    fn open_pause(&self, s: SessionId) -> Option<PauseKind> {
+        match self.pauses.get(&s).and_then(|v| v.last()) {
+            Some(Pause {
+                end: None, kind, ..
+            }) => Some(*kind),
+            _ => None,
+        }
     }
 
     fn store(&mut self, r: ReplicaId, b: BlockHash) {
@@ -225,14 +264,13 @@ impl Classifier {
     /// events after its `ToolStart` and before its `ToolEnd` (or all later
     /// events if it hasn't ended). Positions, not timestamps, decide, so
     /// equal timestamps are ordered by the stream.
-    fn paused_at(&self, s: SessionId, e: usize) -> bool {
-        let Some(ps) = self.pauses.get(&s) else {
-            return false;
-        };
-        // Last pause starting at or before `e`. Pauses don't overlap, so
-        // it is the only candidate.
-        let i = ps.partition_point(|&(start, _)| start < e);
-        i > 0 && ps[i - 1].1.map_or(true, |end| e < end)
+    fn paused_at(&self, s: SessionId, e: usize) -> Option<PauseKind> {
+        let ps = self.pauses.get(&s)?;
+        // Last pause starting before `e`. Pauses don't overlap, so it is
+        // the only candidate.
+        let i = ps.partition_point(|p| p.start < e);
+        let p = ps.get(i.checked_sub(1)?)?;
+        p.end.map_or(true, |end| e < end).then_some(p.kind)
     }
 
     /// Cause for one block that is not usable from `r`'s cache.
@@ -243,10 +281,12 @@ impl Classifier {
             debug_assert!(!self.held_by(r, b));
             Cause::WrongReplica
         } else {
-            match self.last_removed.get(&b) {
-                Some(&e) if self.paused_at(s, e) => Cause::ToolPause,
-                _ => Cause::Capacity,
-            }
+            // Which kind of pause, if any, the eviction fell in decides
+            // between tool_pause, user_wait and capacity.
+            self.last_removed
+                .get(&b)
+                .and_then(|&e| self.paused_at(s, e))
+                .map_or(Cause::Capacity, PauseKind::cause)
         }
     }
 
@@ -262,7 +302,7 @@ impl Classifier {
         tail_tokens: u32,
     ) -> RequestReport {
         let bs = u64::from(block_size);
-        let mut computed = [0u64; 4];
+        let mut computed = [0u64; Cause::COUNT];
         // Cached prefix length, then the first miss's cause carries over.
         let hits = blocks
             .iter()

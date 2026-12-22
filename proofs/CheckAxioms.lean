@@ -5,4 +5,6 @@ import KvScope
 #print axioms KvScope.conservation
 #print axioms KvScope.request_conservation
 #print axioms KvScope.hits_are_prefix
+#print axioms KvScope.pause_sound
 #print axioms KvScope.toolPause_sound
+#print axioms KvScope.userWait_sound

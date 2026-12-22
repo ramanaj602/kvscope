@@ -9,7 +9,7 @@
 //! the same rules.
 
 use crate::event::{BlockHash, Event, ReplicaId, SessionId};
-use crate::Cause;
+use crate::{Cause, PauseKind};
 
 /// Is `b` held by `r` after applying `history`?
 pub fn held(history: &[Event], r: ReplicaId, b: BlockHash) -> bool {
@@ -65,18 +65,25 @@ pub fn last_removal(history: &[Event], b: BlockHash) -> Option<usize> {
     last
 }
 
-/// Is `s` in a tool call after applying `history`? (Its most recent tool
-/// event is a `ToolStart`.)
-pub fn paused(history: &[Event], s: SessionId) -> bool {
+/// Which kind of pause, if any, `s` is in after applying `history`: the
+/// kind its most recent pause event started, or none if that event ended a
+/// pause. (User waits were added after research on public agent traces;
+/// see `Cause::UserWait`.)
+pub fn paused(history: &[Event], s: SessionId) -> Option<PauseKind> {
     history
         .iter()
         .rev()
         .find_map(|e| match e {
-            Event::ToolStart { session, .. } if *session == s => Some(true),
-            Event::ToolEnd { session, .. } if *session == s => Some(false),
+            Event::ToolStart { session, .. } if *session == s => Some(Some(PauseKind::Tool)),
+            Event::UserWaitStart { session, .. } if *session == s => Some(Some(PauseKind::User)),
+            Event::ToolEnd { session, .. } | Event::UserWaitEnd { session, .. }
+                if *session == s =>
+            {
+                Some(None)
+            }
             _ => None,
         })
-        .unwrap_or(false)
+        .flatten()
 }
 
 /// The cause for block `b`, needed by session `s` on replica `r`, given
@@ -94,9 +101,10 @@ pub fn miss_cause(history: &[Event], s: SessionId, r: ReplicaId, b: BlockHash) -
     {
         return Cause::WrongReplica;
     }
-    match last_removal(history, b) {
-        Some(j) if paused(&history[..j], s) => Cause::ToolPause,
-        _ => Cause::Capacity,
+    match last_removal(history, b).and_then(|j| paused(&history[..j], s)) {
+        Some(PauseKind::Tool) => Cause::ToolPause,
+        Some(PauseKind::User) => Cause::UserWait,
+        None => Cause::Capacity,
     }
 }
 
