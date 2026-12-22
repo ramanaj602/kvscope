@@ -37,7 +37,8 @@ For a request from session `S` on replica `R`:
    cached on `R` but after a miss can't be reused, so it takes the cause of
    the first missed block.
 4. **The tail is `cold`.** Its tokens are new content the engine never
-   cached.
+   cached. Reports also show the tail on its own (`tail_tokens`), since it
+   is computed on every request regardless of the cache.
 
 ### What counts as "in a tool call"
 

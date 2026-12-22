@@ -62,6 +62,7 @@ fn never_seen_is_cold_and_tail_is_cold() {
     let r = last_report(&[req(0, 1, 0, &[1, 2], 5)]);
     assert_eq!(r.hit_tokens, 0);
     assert_eq!(tokens(&r, Cause::Cold), 2 * 16 + 5);
+    assert_eq!(r.tail_tokens, 5, "the tail is reported on its own too");
     assert_eq!(r.total_tokens(), 37);
 }
 

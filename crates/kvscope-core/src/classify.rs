@@ -18,6 +18,10 @@ pub struct RequestReport {
     pub hit_tokens: u64,
     /// Computed tokens per cause, indexed by [`Cause::index`].
     pub computed: [u64; 4],
+    /// The partial last block: engines never cache it, so it is always
+    /// computed. Already included in `computed` as `cold`; reported on its
+    /// own because with large blocks it can be a big share of `cold`.
+    pub tail_tokens: u64,
 }
 
 impl RequestReport {
@@ -43,12 +47,15 @@ pub struct Summary {
     pub requests: u64,
     pub hit_tokens: u64,
     pub computed: [u64; 4],
+    /// Uncacheable tail tokens, a part of `cold` (see [`RequestReport::tail_tokens`]).
+    pub tail_tokens: u64,
 }
 
 impl Summary {
     pub fn add(&mut self, r: &RequestReport) {
         self.requests += 1;
         self.hit_tokens += r.hit_tokens;
+        self.tail_tokens += r.tail_tokens;
         for (s, c) in self.computed.iter_mut().zip(r.computed) {
             *s += c;
         }
@@ -280,6 +287,7 @@ impl Classifier {
             replica,
             hit_tokens: hits as u64 * bs,
             computed,
+            tail_tokens: u64::from(tail_tokens),
         }
     }
 }
