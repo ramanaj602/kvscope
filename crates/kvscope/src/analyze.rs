@@ -64,6 +64,15 @@ pub fn render(a: &Analysis, per_session: bool) -> String {
             n,
             pct(n, computed)
         );
+        if c == Cause::Cold {
+            let _ = writeln!(
+                s,
+                "      {:<13}{:>9}  {:>6} of computed (partial last blocks; never cached)",
+                "of which tail",
+                t.tail_tokens,
+                pct(t.tail_tokens, computed)
+            );
+        }
     }
     if per_session && !a.by_session.is_empty() {
         let _ = writeln!(
@@ -104,6 +113,8 @@ mod tests {
         assert_eq!(a.total.computed, [20, 0, 16, 0]);
         let text = render(&a, true);
         assert!(text.contains("tool_pause"));
+        assert_eq!(a.total.tail_tokens, 4);
+        assert!(text.contains("of which tail"), "{text}");
         assert!(text.contains("44.4% of computed"), "{text}");
         assert!(text.contains("\n7 "));
     }

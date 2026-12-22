@@ -108,6 +108,10 @@ proptest! {
                 blocks.len() as u64 * bs + u64::from(*tail_tokens)
             );
 
+            // The tail is reported as given, and is part of cold.
+            prop_assert_eq!(r.tail_tokens, u64::from(*tail_tokens));
+            prop_assert!(r.tail_tokens <= r.computed_for(Cause::Cold));
+
             // Hits form a prefix.
             let first_miss = per_block.iter().position(Option::is_some).unwrap_or(per_block.len());
             prop_assert!(per_block[first_miss..].iter().all(Option::is_some));

@@ -72,7 +72,11 @@ A run is recorded as separate logs, then merged into one trace:
    saw, including any batches it could not recover.
 
 3. **Run the agents** with the harness writing a [harness log](trace-format.md#harness-logs):
-   tool starts and ends, and each prompt's token ids.
+   tool starts and ends, and each prompt's token ids. Stamp each prompt
+   with the time the request is **sent**, before vLLM computes it. vLLM
+   reports storing the prompt's blocks during its prefill; a prompt stamped
+   at completion sorts after those stores and its own blocks look like
+   cache hits.
 
    > **Not yet written.** The agent harness and the hardware and models used
    > for the published results.
@@ -116,6 +120,7 @@ prompt tokens              5
   cache hits               2   40.0% of prompt
   computed                 3   60.0% of prompt
     cold                   1   33.3% of computed
+      of which tail        1   33.3% of computed (partial last blocks; never cached)
     wrong_replica          0    0.0% of computed
     tool_pause             2   66.7% of computed
     capacity               0    0.0% of computed
@@ -124,7 +129,14 @@ session     requests    hit tokens  cold  wrong_replica  tool_pause  capacity
 7                  1             2     1              0           2         0
 ```
 
-`--json` prints the same numbers, total and per session, as JSON.
+`of which tail` is the part of `cold` that is a request's partial last
+block. Engines never cache a partial block, so these tokens are computed
+on every request whatever kvscope's rules say; with large blocks (hybrid
+models can use hundreds of tokens per block) they can be a large share of
+`cold`.
+
+`--json` prints the same numbers, total and per session, as JSON
+(`tail_tokens` is the tail line).
 
 ## Reproduce the published results
 

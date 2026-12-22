@@ -94,6 +94,18 @@ as in a trace, and `prompt` records in place of requests:
 | `token_ids` | The whole prompt, tokenized with the model's tokenizer |
 | `block_size` | Optional. If absent, merge uses the replica's block size from its stores, then `--block-size` |
 
+**Timestamp a prompt when the request is sent.** Merge orders records by
+`t_us`, and a request is classified against the cache as it was at that
+moment. vLLM publishes `block_stored` for a prompt's blocks while it
+computes them, so a prompt stamped at completion would be classified after
+its own blocks were stored, and would count them as hits. (Found by Kevin
+Zimmerman's first two-replica run: a cold warm-up prefill came out as a
+2,880-token hit, while vLLM itself reported 0% prefix-cache hits.)
+
+Tool events follow the same rule: `tool_start` when the agent hands off to
+the tool, `tool_end` when the result is back, both on the same clock as
+the engine logs.
+
 Merge turns each prompt into a `request`. Block `i` of the prompt is the
 stored block whose parent is block `i - 1` and whose tokens match. A block
 never stored gets a fresh id, and so does every block after it.
