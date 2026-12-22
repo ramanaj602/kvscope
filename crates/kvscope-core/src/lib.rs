@@ -38,9 +38,15 @@ use serde::{Deserialize, Serialize};
 ///    on a replica other than `R`.
 /// 3. [`ToolPause`](Cause::ToolPause): `b` is cached nowhere; its most
 ///    recent removal happened while `S` was in a tool call (after its
-///    `ToolStart` and before its `ToolEnd` in the event stream).
-/// 4. [`Capacity`](Cause::Capacity): otherwise (evicted under general
+///    `tool_start` and before its `tool_end` in the event stream).
+/// 4. [`UserWait`](Cause::UserWait): as `ToolPause`, but `S` was waiting on
+///    its user (after its `user_wait_start` and before its
+///    `user_wait_end`).
+/// 5. [`Capacity`](Cause::Capacity): otherwise (evicted under general
 ///    pressure, or by a cache reset).
+///
+/// A session is in at most one pause at a time, so rules 3 and 4 never
+/// both apply.
 ///
 /// Prefix caching only reuses a *contiguous* prefix: once one block misses,
 /// every later block is recomputed even if it is still cached on `R`. Such
@@ -51,19 +57,60 @@ pub enum Cause {
     Cold,
     WrongReplica,
     ToolPause,
+    /// Added after research on public agent traces, December 2026.
+    ///
+    /// Real agent sessions pause in two very different ways. Within a turn
+    /// the agent waits on its own tool calls, which are mostly short:
+    /// Microsoft's study of GitHub Copilot agent traces (3.2M users, 761M
+    /// LLM calls, June 2026) reports a gap between consecutive LLM calls of
+    /// P50 1.2 s and P95 37 s within a turn. Between turns the agent waits
+    /// on its user: P50 172 s and P95 ~75 min. UW's TraceLab (~4,300
+    /// sessions) reports a median human wait of ~1.4 min. The same
+    /// Microsoft study finds prefix-cache hit rates fall from about 95% for
+    /// gaps under 2 minutes to about 0-5% beyond 10 minutes.
+    ///
+    /// Without this cause, evictions during user waits were reported as
+    /// `Capacity`, hiding the longest pauses in real workloads behind
+    /// general memory pressure. See docs/classification.md for sources.
+    UserWait,
     Capacity,
+}
+
+/// The two kinds of pause a session can be in. See [`Cause::UserWait`] for
+/// why they are told apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseKind {
+    /// Waiting on a tool call (`tool_start` .. `tool_end`).
+    Tool,
+    /// Waiting on the user (`user_wait_start` .. `user_wait_end`).
+    User,
+}
+
+impl PauseKind {
+    /// The cause given to a block evicted during this kind of pause.
+    pub const fn cause(self) -> Cause {
+        match self {
+            PauseKind::Tool => Cause::ToolPause,
+            PauseKind::User => Cause::UserWait,
+        }
+    }
 }
 
 impl Cause {
     /// All causes, in rule order.
-    pub const ALL: [Cause; 4] = [
+    pub const ALL: [Cause; 5] = [
         Cause::Cold,
         Cause::WrongReplica,
         Cause::ToolPause,
+        Cause::UserWait,
         Cause::Capacity,
     ];
 
-    /// Index into a `[u64; 4]` per-cause array.
+    /// How many causes there are.
+    pub const COUNT: usize = Cause::ALL.len();
+
+    /// Index into a `[u64; Cause::COUNT]` per-cause array.
     pub const fn index(self) -> usize {
         self as usize
     }
@@ -74,6 +121,7 @@ impl Cause {
             Cause::Cold => "cold",
             Cause::WrongReplica => "wrong_replica",
             Cause::ToolPause => "tool_pause",
+            Cause::UserWait => "user_wait",
             Cause::Capacity => "capacity",
         }
     }

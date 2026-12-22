@@ -37,7 +37,7 @@ impl Rng {
 /// they collide often, and frequent equal timestamps.
 fn gen_trace(rng: &mut Rng) -> Vec<Event> {
     let mut t = 0;
-    let mut paused = [false; 3];
+    let mut paused: [Option<bool>; 3] = [None; 3]; // Some(true) = user wait
     (0..rng.below(60))
         .map(|_| {
             t += rng.below(2);
@@ -59,11 +59,17 @@ fn gen_trace(rng: &mut Rng) -> Vec<Event> {
                 8..=10 => {
                     let session = rng.below(3);
                     let p = &mut paused[session as usize];
-                    *p = !*p;
-                    if *p {
-                        Event::ToolStart { t_us: t, session }
-                    } else {
-                        Event::ToolEnd { t_us: t, session }
+                    match p.take() {
+                        Some(false) => Event::ToolEnd { t_us: t, session },
+                        Some(true) => Event::UserWaitEnd { t_us: t, session },
+                        None if rng.below(2) == 0 => {
+                            *p = Some(true);
+                            Event::UserWaitStart { t_us: t, session }
+                        }
+                        None => {
+                            *p = Some(false);
+                            Event::ToolStart { t_us: t, session }
+                        }
                     }
                 }
                 _ => Event::Request {
@@ -95,10 +101,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut c = Classifier::new();
             for e in read_trace(BufReader::new(File::open(&args[2])?)) {
                 if let Some(r) = c.observe(&e?)? {
-                    let [a, b, cc, d] = Cause::ALL.map(|x| r.computed_for(x));
+                    // Causes in rule order: cold, wrong_replica, tool_pause,
+                    // user_wait, capacity (the same order as proofs/Main.lean).
+                    let computed: Vec<String> = Cause::ALL
+                        .iter()
+                        .map(|&x| r.computed_for(x).to_string())
+                        .collect();
                     println!(
-                        "{{\"index\":{},\"hit_tokens\":{},\"computed\":[{a},{b},{cc},{d}]}}",
-                        r.index, r.hit_tokens
+                        "{{\"index\":{},\"hit_tokens\":{},\"computed\":[{}]}}",
+                        r.index,
+                        r.hit_tokens,
+                        computed.join(",")
                     );
                 }
             }

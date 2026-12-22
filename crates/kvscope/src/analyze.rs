@@ -77,19 +77,20 @@ pub fn render(a: &Analysis, per_session: bool) -> String {
     if per_session && !a.by_session.is_empty() {
         let _ = writeln!(
             s,
-            "\nsession     requests    hit tokens  cold  wrong_replica  tool_pause  capacity"
+            "\nsession     requests    hit tokens  cold  wrong_replica  tool_pause  user_wait  capacity"
         );
         for (id, x) in &a.by_session {
             let _ = writeln!(
                 s,
-                "{:<10}{:>10}{:>14}{:>6}{:>15}{:>12}{:>10}",
+                "{:<10}{:>10}{:>14}{:>6}{:>15}{:>12}{:>11}{:>10}",
                 id,
                 x.requests,
                 x.hit_tokens,
-                x.computed[0],
-                x.computed[1],
-                x.computed[2],
-                x.computed[3]
+                x.computed[Cause::Cold.index()],
+                x.computed[Cause::WrongReplica.index()],
+                x.computed[Cause::ToolPause.index()],
+                x.computed[Cause::UserWait.index()],
+                x.computed[Cause::Capacity.index()]
             );
         }
     }
@@ -110,7 +111,7 @@ mod tests {
 {"kind":"request","t_us":4,"session":7,"replica":0,"blocks":[1,2],"block_size":16,"tail_tokens":4}
 "#;
         let a = analyze(trace.as_bytes()).unwrap();
-        assert_eq!(a.total.computed, [20, 0, 16, 0]);
+        assert_eq!(a.total.computed, [20, 0, 16, 0, 0]);
         let text = render(&a, true);
         assert!(text.contains("tool_pause"));
         assert_eq!(a.total.tail_tokens, 4);

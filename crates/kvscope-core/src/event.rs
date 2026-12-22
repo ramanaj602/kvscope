@@ -45,6 +45,13 @@ pub enum Event {
     ToolStart { t_us: u64, session: SessionId },
     /// `session`'s tool call returned.
     ToolEnd { t_us: u64, session: SessionId },
+    /// `session` finished its turn and is waiting on its user. Added, with
+    /// `UserWaitEnd`, after research on public agent traces showed that
+    /// waits for the user are the longest pauses in real agent workloads
+    /// (see `Cause::UserWait`).
+    UserWaitStart { t_us: u64, session: SessionId },
+    /// The user's next message for `session` arrived.
+    UserWaitEnd { t_us: u64, session: SessionId },
     /// A prefill for `session` on `replica`. `blocks` are the hashes of the
     /// prompt's full blocks in order; `tail_tokens` (< `block_size`) is the
     /// partial last block, which engines never cache.
@@ -68,6 +75,8 @@ impl Event {
             | Event::AllBlocksCleared { t_us, .. }
             | Event::ToolStart { t_us, .. }
             | Event::ToolEnd { t_us, .. }
+            | Event::UserWaitStart { t_us, .. }
+            | Event::UserWaitEnd { t_us, .. }
             | Event::Request { t_us, .. } => t_us,
         }
     }
@@ -89,10 +98,16 @@ pub enum TraceError {
         t_us: u64,
         prev_t_us: u64,
     },
-    /// `ToolStart` for a session already in a tool call.
-    NestedToolStart { index: usize, session: SessionId },
-    /// `ToolEnd` for a session not in a tool call.
-    UnmatchedToolEnd { index: usize, session: SessionId },
+    /// `tool_start` or `user_wait_start` for a session already in a pause
+    /// (of either kind).
+    NestedPause { index: usize, session: SessionId },
+    /// `tool_end` or `user_wait_end` for a session not in that kind of
+    /// pause.
+    UnmatchedPauseEnd {
+        index: usize,
+        session: SessionId,
+        kind: crate::PauseKind,
+    },
     /// `block_size` is 0 or `tail_tokens >= block_size`.
     BadRequestShape { index: usize },
 }
@@ -110,16 +125,22 @@ impl fmt::Display for TraceError {
                 f,
                 "event {index}: time {t_us} is before the previous event's {prev_t_us}"
             ),
-            TraceError::NestedToolStart { index, session } => {
+            TraceError::NestedPause { index, session } => write!(
+                f,
+                "event {index}: session {session} started a pause while already in one"
+            ),
+            TraceError::UnmatchedPauseEnd {
+                index,
+                session,
+                kind,
+            } => {
+                let what = match kind {
+                    crate::PauseKind::Tool => "a tool call",
+                    crate::PauseKind::User => "a user wait",
+                };
                 write!(
                     f,
-                    "event {index}: session {session} started a tool call while in one"
-                )
-            }
-            TraceError::UnmatchedToolEnd { index, session } => {
-                write!(
-                    f,
-                    "event {index}: session {session} ended a tool call it never started"
+                    "event {index}: session {session} ended {what} it was not in"
                 )
             }
             TraceError::BadRequestShape { index } => write!(

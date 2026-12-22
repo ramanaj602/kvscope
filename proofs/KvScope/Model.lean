@@ -17,8 +17,24 @@ inductive Cause where
   | cold
   | wrongReplica
   | toolPause
+  /-- Added after research on public agent traces (December 2026): real
+  agents pause far longer waiting on their user than on their tools, so
+  evictions during user waits get their own cause instead of `capacity`.
+  See `docs/classification.md` and `Cause::UserWait` in kvscope-core. -/
+  | userWait
   | capacity
   deriving DecidableEq, Repr
+
+/-- The two kinds of pause a session can be in. -/
+inductive PauseKind where
+  | tool
+  | user
+  deriving DecidableEq, Repr
+
+/-- The cause for a block evicted during each kind of pause. -/
+def PauseKind.cause : PauseKind → Cause
+  | .tool => .toolPause
+  | .user => .userWait
 
 inductive Event where
   /-- The engine cached `blocks` on `replica`. -/
@@ -29,6 +45,10 @@ inductive Event where
   | cleared (replica : Nat)
   | toolStart (session : Nat)
   | toolEnd (session : Nat)
+  /-- The session finished its turn and is waiting on its user. -/
+  | userWaitStart (session : Nat)
+  /-- The user's next message arrived. -/
+  | userWaitEnd (session : Nat)
   /-- A prefill: full-block hashes in order, block size, partial-tail tokens. -/
   | request (session replica : Nat) (blocks : List Nat) (blockSize tail : Nat)
   deriving Repr
@@ -76,18 +96,23 @@ def removalAt (h : List Event) (i b : Nat) : Bool :=
 def lastRemoval (h : List Event) (b : Nat) : Option Nat :=
   (List.range h.length).foldl (fun acc i => if removalAt h i b then some i else acc) none
 
-def pausedStep (s : Nat) (p : Bool) : Event → Bool
-  | .toolStart s' => if s' = s then true else p
-  | .toolEnd s' => if s' = s then false else p
+def pauseStep (s : Nat) (p : Option PauseKind) : Event → Option PauseKind
+  | .toolStart s' => if s' = s then some .tool else p
+  | .toolEnd s' => if s' = s then none else p
+  | .userWaitStart s' => if s' = s then some .user else p
+  | .userWaitEnd s' => if s' = s then none else p
   | _ => p
 
-/-- Is session `s` in a tool call after the events in `h`? -/
-def paused (h : List Event) (s : Nat) : Bool := h.foldl (pausedStep s) false
+/-- Which kind of pause, if any, session `s` is in after the events in `h`. -/
+def pauseState (h : List Event) (s : Nat) : Option PauseKind := h.foldl (pauseStep s) none
 
 /-! ## The rules -/
 
 def pauseCause (h : List Event) (s : Nat) : Option Nat → Cause
-  | some j => if paused (h.take j) s then .toolPause else .capacity
+  | some j =>
+    match pauseState (h.take j) s with
+    | some k => k.cause
+    | none => .capacity
   | none => .capacity
 
 /-- Cause for a block that `r` can't serve, needed by session `s`. -/

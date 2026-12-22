@@ -123,10 +123,11 @@ prompt tokens              5
       of which tail        1   33.3% of computed (partial last blocks; never cached)
     wrong_replica          0    0.0% of computed
     tool_pause             2   66.7% of computed
+    user_wait              0    0.0% of computed
     capacity               0    0.0% of computed
 
-session     requests    hit tokens  cold  wrong_replica  tool_pause  capacity
-7                  1             2     1              0           2         0
+session     requests    hit tokens  cold  wrong_replica  tool_pause  user_wait  capacity
+7                  1             2     1              0           2          0         0
 ```
 
 `of which tail` is the part of `cold` that is a request's partial last

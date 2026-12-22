@@ -8,20 +8,23 @@ away right before the agent comes back for it, and the whole prefix gets
 recomputed. kvscope measures how often that happens.
 
 kvscope listens to vLLM's KV-cache events and to an agent harness's tool
-start/end events, then labels every recomputed prefill token with a cause:
+and user-wait events, then labels every recomputed prefill token with a
+cause:
 
 | Cause | Meaning |
 |---|---|
 | `cold` | The prefix was never cached. |
 | `tool_pause` | Evicted while its session was waiting on a tool call. |
+| `user_wait` | Evicted while its session was waiting on its user (added after research on public agent traces). |
 | `capacity` | Evicted under general memory pressure. |
 | `wrong_replica` | Cached, but on a different replica than the one serving the request. |
 
 The classifier is small, safe Rust. Its key properties are proved in Lean 4
 for a model of the classifier, and the Rust code is checked against that
 model on random traces: every recomputed token gets exactly one cause, the
-per-cause counts add up to the total, and `tool_pause` fires only when the
-eviction really happened during that session's pause.
+per-cause counts add up to the total, and `tool_pause` and `user_wait` fire
+only when the eviction really happened during that kind of pause of that
+session.
 
 Documentation: [docs/](docs/README.md).
 

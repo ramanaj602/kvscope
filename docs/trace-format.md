@@ -30,6 +30,8 @@ order. Blank lines are ignored. Parsing and writing are in
 | `all_blocks_cleared` | `t_us`, `replica` | The engine dropped its whole prefix cache on `replica` |
 | `tool_start` | `t_us`, `session` | `session` started waiting on a tool call |
 | `tool_end` | `t_us`, `session` | `session`'s tool call returned |
+| `user_wait_start` | `t_us`, `session` | `session` finished its turn and is waiting on its user |
+| `user_wait_end` | `t_us`, `session` | The user's next message for `session` arrived |
 | `request` | `t_us`, `session`, `replica`, `blocks`, `block_size`, `tail_tokens` (default 0) | A prefill: the prompt's full-block hashes in order, and the partial last block's token count |
 
 ## Ordering
@@ -47,8 +49,8 @@ unchanged.
 |---|---|
 | `Parse` | A line isn't valid JSON for an event (reported with its line number) |
 | `OutOfOrder` | An event's time is earlier than the one before it |
-| `NestedToolStart` | `tool_start` for a session already in a tool call |
-| `UnmatchedToolEnd` | `tool_end` for a session not in a tool call |
+| `NestedPause` | `tool_start` or `user_wait_start` for a session already in a pause of either kind |
+| `UnmatchedPauseEnd` | `tool_end` or `user_wait_end` for a session not in that kind of pause |
 | `BadRequestShape` | `block_size` is 0, or `tail_tokens` is not less than `block_size` |
 
 Engine events are lenient on purpose, because engines can report a block
@@ -81,7 +83,8 @@ same block has the same id whichever mode vLLM uses, and on every replica.
 
 ### Harness logs
 
-Written by the agent harness. They hold `tool_start` and `tool_end` events
+Written by the agent harness. They hold `tool_start`, `tool_end`,
+`user_wait_start` and `user_wait_end` events
 as in a trace, and `prompt` records in place of requests:
 
 ```json
@@ -102,9 +105,11 @@ its own blocks were stored, and would count them as hits. (Found by Kevin
 Zimmerman's first two-replica run: a cold warm-up prefill came out as a
 2,880-token hit, while vLLM itself reported 0% prefix-cache hits.)
 
-Tool events follow the same rule: `tool_start` when the agent hands off to
-the tool, `tool_end` when the result is back, both on the same clock as
-the engine logs.
+Pause events follow the same rule, on the same clock as the engine logs:
+`tool_start` when the agent hands off to the tool, `tool_end` when the
+result is back; `user_wait_start` when the agent's turn ends and it hands
+control back to its user, `user_wait_end` when the user's next message
+arrives (before that message's prompt).
 
 Merge turns each prompt into a `request`. Block `i` of the prompt is the
 stored block whose parent is block `i - 1` and whose tokens match. A block

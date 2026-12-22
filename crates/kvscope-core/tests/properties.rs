@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Property tests: on random valid traces, the streaming classifier agrees
 //! with the naive reference, and its reports satisfy the invariants the
-//! Lean model proves (partition, conservation, tool_pause soundness).
+//! Lean model proves (partition, conservation, tool_pause and user_wait
+//! soundness).
 
 use kvscope_core::reference;
-use kvscope_core::{Cause, Classifier, Event};
+use kvscope_core::{Cause, Classifier, Event, PauseKind};
 use proptest::prelude::*;
 
 /// Raw generator ops; `build` turns them into a valid trace.
@@ -13,7 +14,8 @@ enum Op {
     Store(u32, Vec<u64>),
     Remove(u32, Vec<u64>),
     Clear(u32),
-    Tool(u64),
+    /// Toggle a pause for a session; `true` means a user wait.
+    Pause(u64, bool),
     Req(u64, u32, Vec<u64>, u32),
 }
 
@@ -24,17 +26,17 @@ fn op() -> impl Strategy<Value = Op> {
         4 => (0u32..3, blocks.clone()).prop_map(|(r, b)| Op::Store(r, b)),
         3 => (0u32..3, blocks.clone()).prop_map(|(r, b)| Op::Remove(r, b)),
         1 => (0u32..3).prop_map(Op::Clear),
-        3 => (0u64..3).prop_map(Op::Tool),
+        3 => (0u64..3, any::<bool>()).prop_map(|(s, user)| Op::Pause(s, user)),
         4 => (0u64..3, 0u32..3, blocks, 0u32..4).prop_map(|(s, r, b, t)| Op::Req(s, r, b, t)),
     ]
 }
 
-/// Time steps of 0 or 1 µs, so equal timestamps are common. `Tool(s)`
-/// toggles session `s` in and out of a tool call, which keeps every trace
-/// valid.
+/// Time steps of 0 or 1 µs, so equal timestamps are common. `Pause(s, _)`
+/// ends session `s`'s current pause if it has one, or else starts a tool
+/// call or a user wait, which keeps every trace valid.
 fn build(ops: Vec<(Op, bool)>) -> Vec<Event> {
     let mut t = 0;
-    let mut paused = [false; 3];
+    let mut paused: [Option<PauseKind>; 3] = [None; 3];
     ops.into_iter()
         .map(|(op, tick)| {
             t += u64::from(tick);
@@ -50,13 +52,19 @@ fn build(ops: Vec<(Op, bool)>) -> Vec<Event> {
                     blocks,
                 },
                 Op::Clear(replica) => Event::AllBlocksCleared { t_us: t, replica },
-                Op::Tool(session) => {
+                Op::Pause(session, user) => {
                     let p = &mut paused[session as usize];
-                    *p = !*p;
-                    if *p {
-                        Event::ToolStart { t_us: t, session }
-                    } else {
-                        Event::ToolEnd { t_us: t, session }
+                    match p.take() {
+                        Some(PauseKind::Tool) => Event::ToolEnd { t_us: t, session },
+                        Some(PauseKind::User) => Event::UserWaitEnd { t_us: t, session },
+                        None if user => {
+                            *p = Some(PauseKind::User);
+                            Event::UserWaitStart { t_us: t, session }
+                        }
+                        None => {
+                            *p = Some(PauseKind::Tool);
+                            Event::ToolStart { t_us: t, session }
+                        }
                     }
                 }
                 Op::Req(session, replica, blocks, tail_tokens) => Event::Request {
@@ -93,7 +101,7 @@ proptest! {
             let per_block = reference::classify_at(&events, i);
 
             // Agreement with the reference, cause by cause.
-            let mut expect = [0u64; 4];
+            let mut expect = [0u64; Cause::COUNT];
             for c in per_block.iter().flatten() {
                 expect[c.index()] += bs;
             }
@@ -116,20 +124,23 @@ proptest! {
             let first_miss = per_block.iter().position(Option::is_some).unwrap_or(per_block.len());
             prop_assert!(per_block[first_miss..].iter().all(Option::is_some));
 
-            // tool_pause soundness, stated without the reference's helpers:
-            // some earlier event removed a block of this request from a
-            // replica while this session was inside a tool call.
-            if r.computed_for(Cause::ToolPause) > 0 {
-                let Event::Request { session, .. } = e else { unreachable!() };
-                let witnessed = events[..i].iter().enumerate().any(|(j, ev)| {
-                    let removes = match ev {
-                        Event::BlockRemoved { blocks: rb, .. } => rb.iter().any(|b| blocks.contains(b)),
-                        Event::AllBlocksCleared { .. } => true,
-                        _ => false,
-                    };
-                    removes && reference::paused(&events[..j], *session)
-                });
-                prop_assert!(witnessed, "tool_pause without a removal during the session's pause");
+            // tool_pause and user_wait soundness, stated without the
+            // reference's cause rules: some earlier event removed a block of
+            // this request from a replica while this session was in that
+            // kind of pause.
+            for kind in [PauseKind::Tool, PauseKind::User] {
+                if r.computed_for(kind.cause()) > 0 {
+                    let Event::Request { session, .. } = e else { unreachable!() };
+                    let witnessed = events[..i].iter().enumerate().any(|(j, ev)| {
+                        let removes = match ev {
+                            Event::BlockRemoved { blocks: rb, .. } => rb.iter().any(|b| blocks.contains(b)),
+                            Event::AllBlocksCleared { .. } => true,
+                            _ => false,
+                        };
+                        removes && reference::paused(&events[..j], *session) == Some(kind)
+                    });
+                    prop_assert!(witnessed, "{:?} without a removal during that kind of pause", kind.cause());
+                }
             }
         }
     }
