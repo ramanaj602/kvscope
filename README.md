@@ -38,15 +38,16 @@ crates/mrmw-ring/   Lock-free multi-reader/multi-writer ring in shared memory
                     (the event log kvscope's components share)
 crates/kvscope-core/  Trace format (JSON Lines) and the cause classifier;
                     safe Rust, checked against a naive reference by property tests
-crates/kvscope/     The kvscope command: listen-vllm, merge, analyze
+crates/kvscope/     The kvscope command: listen-vllm, replay (the agent harness),
+                    merge, analyze
 .github/workflows/  CI: fmt, clippy, tests on x86 Linux + ARM macOS, MSRV, Miri, Loom
 proofs/             Lean 4 model of the classifier and its proofs
 docs/               Overview, architecture, classification rules, trace format,
-                    running, results, verification
+                    the agent harness, running, results, verification
 scripts/            mutation-check.sh
 ```
 
-Coming next: `harness/` (vLLM launcher + agent driver).
+Coming next: published runs on rented GPUs, and an SSD-tier simulator.
 
 ## Build
 

@@ -96,6 +96,13 @@ as in a trace, and `prompt` records in place of requests:
 | `session`, `replica` | As in a trace |
 | `token_ids` | The whole prompt, tokenized with the model's tokenizer |
 | `block_size` | Optional. If absent, merge uses the replica's block size from its stores, then `--block-size` |
+| `synth` | In place of `token_ids`: the recipe `kvscope replay` built the prompt from (`seed`, `blocks`, `block_tokens`, `token_lo`, `token_hi`). Merge rebuilds the tokens from it; see [the harness](harness.md#prompts) |
+
+Pause records from `kvscope replay` can carry two more fields. A pause it
+labelled from a main-agent gap alone has `"main":true` and `gap_us`, the
+recorded gap in microseconds. `merge --user-wait-after SECS` labels those
+pauses again: a user wait if `gap_us` is at least the cutoff, a tool call
+otherwise. Other pauses pass through as written.
 
 **Timestamp a prompt when the request is sent.** Merge orders records by
 `t_us`, and a request is classified against the cache as it was at that

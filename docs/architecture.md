@@ -1,7 +1,7 @@
 # Architecture
 
 ```
- agent harness ──tool_start / tool_end / prompts──► harness log ──┐
+ kvscope replay ──pauses / prompts──► harness log ──────────────────┐
                                                                   ├─► kvscope merge ─► trace ─► kvscope analyze ─► report
  vLLM replicas ──ZMQ──► kvscope listen-vllm ──► engine logs ──────┘                    (kvscope-core classifier)
 ```
@@ -13,7 +13,7 @@
 | Lean model and proofs | [`proofs/`](../proofs) | Done. Four properties proved; the compiled model agrees with the Rust classifier on random traces |
 | vLLM listener | [`crates/kvscope`](../crates/kvscope) (`listen-vllm`) | Done. Decodes vLLM's ZMQ event stream (both event encodings), fills gaps by replay; tested against a fake vLLM, not yet against a real one |
 | Merge and analyze | [`crates/kvscope`](../crates/kvscope) (`merge`, `analyze`) | Done |
-| Agent harness | `harness/` | Not yet written |
+| Agent harness | [`crates/kvscope`](../crates/kvscope) (`replay`) | Done. Replays public Claude Code traces against vLLM's completions API ([how](harness.md)); tested against a fake vLLM, not yet against a real one |
 
 ## Event flow
 
@@ -21,7 +21,8 @@
    removed, cache cleared. The adapter tags each with its replica and a
    timestamp and writes it to the event log.
 2. The agent harness writes a `tool_start` when a session begins a tool
-   call and a `tool_end` when the call returns.
+   call and a `tool_end` when the call returns, and `user_wait_start` and
+   `user_wait_end` around a wait on the user.
 3. Each prefill request is written with its session, replica and the
    hashes of its prompt's full blocks.
 4. The classifier reads the log in order and emits one report per request.
