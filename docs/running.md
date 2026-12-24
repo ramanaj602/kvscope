@@ -120,6 +120,45 @@ shows each group's kind and which one it modelled. Prompts are matched to blocks
 tokens, so models whose block hashes also cover LoRA adapters, images or a
 cache salt aren't supported yet; the listener counts such blocks.
 
+## On a rented GPU
+
+Two scripts do the whole thing on a fresh GPU pod (RunPod or any Linux
+machine with an NVIDIA GPU). Everything goes under `/workspace` (`WORK` to
+change it), which survives a stopped RunPod pod.
+
+```sh
+curl -sSfO https://raw.githubusercontent.com/ramanaj602/kvscope/main/scripts/pod-setup.sh
+bash pod-setup.sh
+```
+
+`pod-setup.sh` installs Rust and builds kvscope, installs vLLM in a virtual
+environment, downloads the cc-traces dataset, converts it to one trace per
+line, and prints the traces' pause lengths, with a histogram in
+`results/gaps.png`. Check those against the published numbers before any
+run counts. It's safe to run again; each step skips what's done.
+
+`pod-run.sh` does one run: a fresh vLLM with KV events on, the listener, the
+replay, then merge and analyze at user-wait cutoffs of 30, 60 and 120
+seconds. Run it inside `tmux`, so a dropped SSH connection doesn't end it.
+
+```sh
+scripts/pod-run.sh smoke                                    # ~15 min end-to-end check
+scripts/pod-run.sh run c12 --concurrency 12                 # real time
+scripts/pod-run.sh run c12-x50 --concurrency 12 --pause-scale 0.02
+```
+
+Each run's folder, `results/<name>/`, holds the logs, the merged traces, a
+report per cutoff (text and JSON), and `meta.txt`: what was run on what.
+The model (`MODEL`, default Qwen/Qwen3-8B), context length
+(`MAX_MODEL_LEN`, default 131072) and other settings are environment
+variables, listed at the top of the script. The prompts are synthetic token
+ids, so the script lets vLLM run the model past its trained context length:
+output quality doesn't matter, only the work.
+
+Without a GPU, `scripts/test-pod-scripts.sh` runs the same scripts against
+`scripts/fake-vllm.py`, which speaks vLLM's HTTP API and KV-event stream
+with a small simulated cache. CI runs it on every push.
+
 ## Analyze and report
 
 ```sh
