@@ -49,7 +49,10 @@ read -r -a EXTRA_VLLM <<<"${VLLM_ARGS:-}"
 # model's rotary positions with YaRN, Qwen's documented method (factor 4 over
 # 32,768 = 131,072), or long prompts run off its position table and the GPU
 # aborts. vLLM 0.35 replaces the whole rope block with the override, so
-# rope_theta (1,000,000 in the model's config) has to be repeated.
+# rope_theta (1,000,000 in the model's config) has to be repeated, and it
+# takes the context limit from max_position_embeddings, not from YaRN's
+# factor, so that is raised to match (YaRN sizes its own position table
+# from original_max_position_embeddings x factor).
 if [[ -z ${HF_OVERRIDES+set} ]]; then
   HF_OVERRIDES=""
   if [[ $MODEL == Qwen/Qwen3-8B && $MAX_MODEL_LEN -gt 40960 ]]; then
@@ -57,7 +60,7 @@ if [[ -z ${HF_OVERRIDES+set} ]]; then
       echo "error: Qwen3-8B with YaRN factor 4 reaches 131072 tokens; lower MAX_MODEL_LEN" >&2
       exit 2
     fi
-    HF_OVERRIDES='{"rope_scaling":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768,"rope_theta":1000000}}'
+    HF_OVERRIDES='{"max_position_embeddings":131072,"rope_scaling":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768,"rope_theta":1000000}}'
   fi
 fi
 override_args=()
