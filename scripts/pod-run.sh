@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# One kvscope run on a GPU pod set up by pod-setup.sh: start a fresh vLLM
+# with KV events on, record its events, replay agent traces against it, then
+# merge and analyze at three user-wait cutoffs.
+#
+#   pod-run.sh smoke                       # ~15 min end-to-end check
+#   pod-run.sh run c12 --concurrency 12    # a real run, named c12
+#   pod-run.sh run c12-x50 --concurrency 12 --pause-scale 0.02
+#
+# Arguments after the name go to `kvscope replay` (see `kvscope replay --help`).
+# Each run gets a fresh vLLM, so no cache carries over from the last one.
+#
+# Settings, as environment variables:
+#   WORK            set up by pod-setup.sh                   (/workspace)
+#   MODEL           model vLLM serves                        (Qwen/Qwen3-8B)
+#   MAX_MODEL_LEN   vLLM --max-model-len                     (131072)
+#   GPU_MEM         vLLM --gpu-memory-utilization            (0.90)
+#   TRACES          traces, one per line                     ($WORK/traces.jsonl)
+#   CUTOFFS         user-wait cutoffs to report, seconds     (30 60 120)
+#   VLLM_ARGS       more arguments for `vllm serve`
+#
+# Results go to $WORK/results/<name>/: the logs, merged traces, one report
+# per cutoff (text and JSON), and what was run on what.
+
+set -euo pipefail
+
+WORK=${WORK:-/workspace}
+MODEL=${MODEL:-Qwen/Qwen3-8B}
+MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}
+GPU_MEM=${GPU_MEM:-0.90}
+TRACES=${TRACES:-$WORK/traces.jsonl}
+read -r -a CUTOFFS <<<"${CUTOFFS:-30 60 120}"
+read -r -a EXTRA_VLLM <<<"${VLLM_ARGS:-}"
+
+export RUSTUP_HOME="$WORK/.rustup" CARGO_HOME="$WORK/.cargo" HF_HOME="$WORK/.hf"
+KVSCOPE="$WORK/kvscope/target/release/kvscope"
+# shellcheck source=/dev/null
+[[ -f "$WORK/venv/bin/activate" ]] && . "$WORK/venv/bin/activate"
+
+HTTP_PORT=8000
+EVENTS=tcp://127.0.0.1:5557
+REPLAY=tcp://127.0.0.1:5558
+
+usage() {
+  sed -n '4,12p' "$0" | sed 's/^# \{0,1\}//'
+  exit 2
+}
+
+mode=${1:-}
+case $mode in
+  smoke)
+    name="smoke-$(date +%Y%m%d-%H%M%S)"
+    shift
+    # Two sessions, pauses divided by 50, ten minutes at most: fast, and
+    # not a measurement.
+    replay_args=(--limit 2 --concurrency 2 --pause-scale 0.02 --duration 600 "$@")
+    ;;
+  run)
+    [[ $# -ge 2 ]] || usage
+    name=$2
+    shift 2
+    replay_args=("$@")
+    ;;
+  *) usage ;;
+esac
+
+[[ -x $KVSCOPE ]] || { echo "error: $KVSCOPE not built; run pod-setup.sh" >&2; exit 1; }
+[[ -s $TRACES ]] || { echo "error: no traces at $TRACES" >&2; exit 1; }
+command -v vllm >/dev/null || { echo "error: vllm not on PATH; run pod-setup.sh" >&2; exit 1; }
+
+OUT="$WORK/results/$name"
+if [[ -e $OUT ]]; then
+  echo "error: $OUT exists; pick another name" >&2
+  exit 1
+fi
+mkdir -p "$OUT"
+log() { printf '[%s] %s\n' "$(date +%T)" "$*" | tee -a "$OUT/run.log"; }
+
+pids=()
+cleanup() {
+  for p in "${pids[@]}"; do
+    kill "$p" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+}
+trap cleanup EXIT
+
+if curl -sf "http://127.0.0.1:$HTTP_PORT/health" >/dev/null; then
+  echo "error: something is already serving on port $HTTP_PORT; stop it first" >&2
+  exit 1
+fi
+
+# What was run on what, for the write-up.
+{
+  echo "name: $name"
+  echo "date: $(date -u +%FT%TZ)"
+  echo "kvscope: $(git -C "$WORK/kvscope" describe --always --dirty) ($("$KVSCOPE" --version))"
+  echo "vllm: $(python -c 'import vllm; print(vllm.__version__)' 2>/dev/null || echo unknown)"
+  echo "model: $MODEL"
+  echo "max_model_len: $MAX_MODEL_LEN"
+  echo "gpu_memory_utilization: $GPU_MEM"
+  echo "traces: $TRACES ($(wc -l <"$TRACES") traces)"
+  echo "replay args: ${replay_args[*]}"
+  echo "vllm args: ${EXTRA_VLLM[*]:-}"
+  nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null |
+    sed 's/^/gpu: /' || true
+} >"$OUT/meta.txt"
+
+log "starting vLLM ($MODEL)"
+# The prompts are synthetic token ids, so output quality doesn't matter, only
+# the work: allow a context past the model's trained length.
+export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+vllm serve "$MODEL" \
+  --host 127.0.0.1 --port "$HTTP_PORT" \
+  --max-model-len "$MAX_MODEL_LEN" --gpu-memory-utilization "$GPU_MEM" \
+  --kv-events-config "{\"enable_kv_cache_events\": true, \"publisher\": \"zmq\",
+    \"endpoint\": \"tcp://127.0.0.1:5557\", \"replay_endpoint\": \"tcp://127.0.0.1:5558\"}" \
+  "${EXTRA_VLLM[@]}" >"$OUT/vllm.log" 2>&1 &
+pids+=($!)
+
+# Weights download on the first run, so allow a while.
+for _ in $(seq 1 180); do
+  curl -sf "http://127.0.0.1:$HTTP_PORT/health" >/dev/null && break
+  kill -0 "${pids[0]}" 2>/dev/null || { log "vLLM exited; see $OUT/vllm.log"; tail -20 "$OUT/vllm.log"; exit 1; }
+  sleep 10
+done
+curl -sf "http://127.0.0.1:$HTTP_PORT/health" >/dev/null || { log "vLLM not up after 30 min"; exit 1; }
+log "vLLM is up"
+
+# Started after vLLM is up; the replay endpoint fills in anything published
+# before the listener connected.
+log "starting the listener"
+"$KVSCOPE" listen-vllm --replica 0 --endpoint "$EVENTS" --replay "$REPLAY" \
+  --out "$OUT/engine-0.jsonl" 2>"$OUT/listen.log" &
+listener=$!
+pids+=("$listener")
+sleep 2
+
+log "replaying: ${replay_args[*]}"
+"$KVSCOPE" replay --traces "$TRACES" --endpoint "http://127.0.0.1:$HTTP_PORT" \
+  --model "$MODEL" --max-model-len "$MAX_MODEL_LEN" --out "$OUT/harness.jsonl" \
+  "${replay_args[@]}" 2>&1 | tee "$OUT/replay.txt"
+
+# Let the last KV events arrive, then stop the listener so it writes its
+# summary, and stop vLLM.
+sleep 5
+kill -INT "$listener"
+wait "$listener" 2>/dev/null || true
+kill -INT "${pids[0]}" 2>/dev/null || true
+log "listener: $(tail -1 "$OUT/listen.log")"
+
+for cut in "${CUTOFFS[@]}"; do
+  "$KVSCOPE" merge --user-wait-after "$cut" --out "$OUT/run-$cut.jsonl" \
+    "$OUT/engine-0.jsonl" "$OUT/harness.jsonl" 2>"$OUT/merge-$cut.txt"
+  "$KVSCOPE" analyze "$OUT/run-$cut.jsonl" >"$OUT/report-$cut.txt"
+  "$KVSCOPE" analyze --json --per-session "$OUT/run-$cut.jsonl" >"$OUT/report-$cut.json"
+done
+
+first=${CUTOFFS[0]}
+log "merge: $(cat "$OUT/merge-$first.txt")"
+if grep -q "prompts: 0," "$OUT/merge-$first.txt"; then
+  log "PROBLEM: no prompts in the harness log"
+  exit 1
+fi
+if grep -q "matched_blocks: 0," "$OUT/merge-$first.txt"; then
+  log "PROBLEM: no prompt block matched a block vLLM stored; the synthetic tokens"
+  log "and vLLM's stored tokens differ (check vllm.log and the --token-range)"
+  exit 1
+fi
+
+for cut in "${CUTOFFS[@]}"; do
+  echo
+  echo "=== user-wait cutoff ${cut}s ==="
+  cat "$OUT/report-$cut.txt"
+done | tee -a "$OUT/run.log"
+log "results in $OUT"
