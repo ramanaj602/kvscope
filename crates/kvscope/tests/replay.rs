@@ -16,8 +16,9 @@ use tokio::net::TcpListener;
 /// main request 192 s after the subagents finish.
 const TRACE: &str = r#"{"id":"abc","block_size":64,"requests":[{"t":0.0,"type":"s","in":128,"out":5,"hash_ids":[0,1],"api_time":1.0},{"t":3.0,"type":"n","in":192,"out":5,"hash_ids":[0,1,2],"api_time":1.0},{"t":5.0,"type":"subagent","requests":[{"t":5.0,"type":"n","in":64,"out":1,"hash_ids":[0],"api_time":1.0},{"t":7.0,"type":"n","in":128,"out":1,"hash_ids":[0,9],"api_time":1.0}]},{"t":5.5,"type":"subagent","requests":[{"t":5.5,"type":"n","in":64,"out":1,"hash_ids":[0],"api_time":0.5}]},{"t":200.0,"type":"n","in":256,"out":5,"hash_ids":[0,1,2,3],"api_time":1.0}]}"#;
 
-/// Answers every completions request with `{}` and keeps the bodies.
-async fn fake_vllm() -> (String, Arc<Mutex<Vec<Value>>>) {
+/// Answers every completions request with `{}` after `delay`, and keeps
+/// the bodies.
+async fn fake_vllm_after(delay: Duration) -> (String, Arc<Mutex<Vec<Value>>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -49,6 +50,7 @@ async fn fake_vllm() -> (String, Arc<Mutex<Vec<Value>>>) {
                     assert!(head.starts_with("post /v1/completions"), "{head}");
                     let body: Value = serde_json::from_slice(&buf[h + 4..h + 4 + len]).unwrap();
                     seen.lock().unwrap().push(body);
+                    tokio::time::sleep(delay).await;
                     let resp = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
                     s.write_all(resp.as_bytes()).await.unwrap();
                     return;
@@ -57,6 +59,10 @@ async fn fake_vllm() -> (String, Arc<Mutex<Vec<Value>>>) {
         }
     });
     (url, bodies)
+}
+
+async fn fake_vllm() -> (String, Arc<Mutex<Vec<Value>>>) {
+    fake_vllm_after(Duration::ZERO).await
 }
 
 fn config(url: String) -> ReplayConfig {
@@ -73,9 +79,10 @@ fn config(url: String) -> ReplayConfig {
         token_range: (1000, 30000),
         stagger: Duration::ZERO,
         duration: None,
+        drain: Duration::from_secs(10),
         request_timeout: Duration::from_secs(10),
         // 200 recorded seconds take 0.2 s.
-        time_scale: 0.001,
+        pause_scale: 0.001,
     }
 }
 
@@ -104,9 +111,10 @@ async fn run(cfg: ReplayConfig, traces: String) -> (replay::ReplayStats, Vec<Val
     (stats, recs, text)
 }
 
+/// The trace-relevant records of one session (responses left out).
 fn kinds_for(recs: &[Value], session: u64) -> Vec<String> {
     recs.iter()
-        .filter(|r| r["session"] == session)
+        .filter(|r| r["session"] == session && r["kind"] != "response")
         .map(|r| r["kind"].as_str().unwrap().to_string())
         .collect()
 }
@@ -164,9 +172,22 @@ async fn replays_a_session_with_its_pauses() {
     );
     assert_eq!(last["max_tokens"], 5);
     assert_eq!(last["ignore_eos"], true);
+    assert_eq!(last["stream"], true, "streamed, to time the first token");
 
-    // Each prompt record is ordered before its pause end, and times rise
-    // within a session.
+    // The log starts with the settings, and every request has a response
+    // record with its timing.
+    assert_eq!(recs[0]["kind"], "replay_meta");
+    assert_eq!(recs[0]["pause_scale"], 0.001);
+    let responses: Vec<_> = recs.iter().filter(|r| r["kind"] == "response").collect();
+    assert_eq!(responses.len(), 6);
+    assert!(responses
+        .iter()
+        .all(|r| r["ok"] == true
+            && r["ttft_us"].as_u64().unwrap() <= r["latency_us"].as_u64().unwrap()));
+    assert_eq!(stats.ttft_us.count, 6);
+    assert!(stats.ttft_us.p50 <= stats.ttft_us.p99);
+
+    // Times rise within a session.
     for s in [main, main + 1] {
         let ts: Vec<u64> = recs
             .iter()
@@ -243,4 +264,72 @@ async fn skip_limit_truncate_and_cap() {
         .unwrap()
         .iter()
         .all(|b| b["prompt"].as_array().unwrap().len() <= 128));
+}
+
+/// A long session: requests every 10 recorded seconds.
+fn long_trace() -> String {
+    let reqs: Vec<String> = (0..50)
+        .map(|i| {
+            format!(
+                r#"{{"t":{t},"type":"n","in":64,"out":1,"hash_ids":[{i}],"api_time":0.0}}"#,
+                t = i * 10
+            )
+        })
+        .collect();
+    format!(r#"{{"id":"long","requests":[{}]}}"#, reqs.join(","))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_the_deadline_requests_in_flight_finish() {
+    // Each response takes 400 ms; the deadline lands while one is running.
+    let (url, _) = fake_vllm_after(Duration::from_millis(400)).await;
+    let mut cfg = config(url);
+    cfg.pause_scale = 0.0;
+    cfg.duration = Some(Duration::from_millis(600));
+    let (stats, recs, _) = run(cfg, format!("{}\n", long_trace())).await;
+
+    assert!(stats.stopped_early);
+    assert_eq!(stats.abandoned_requests, 0);
+    let prompts = recs.iter().filter(|r| r["kind"] == "prompt").count();
+    let responses = recs.iter().filter(|r| r["kind"] == "response").count();
+    assert_eq!(prompts, 2, "one finished, one in flight at the deadline");
+    assert_eq!(
+        responses, prompts,
+        "the one in flight was allowed to finish"
+    );
+    assert!(recs.last().unwrap()["kind"] == "response");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn past_the_drain_time_requests_are_abandoned() {
+    let (url, _) = fake_vllm_after(Duration::from_secs(5)).await;
+    let mut cfg = config(url);
+    cfg.duration = Some(Duration::from_millis(100));
+    cfg.drain = Duration::from_millis(100);
+    let started = std::time::Instant::now();
+    let (stats, recs, _) = run(cfg, format!("{}\n", long_trace())).await;
+
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(stats.stopped_early);
+    assert_eq!(stats.abandoned_requests, 1);
+    assert_eq!(recs.iter().filter(|r| r["kind"] == "response").count(), 0);
+    assert!(replay::render(&stats).contains("1 requests abandoned"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_cuts_a_long_pause_short() {
+    // The second request is 10 recorded seconds away at full scale: the
+    // deadline must not wait for it.
+    let (url, _) = fake_vllm().await;
+    let mut cfg = config(url);
+    cfg.pause_scale = 1.0;
+    cfg.duration = Some(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let (stats, recs, _) = run(cfg, format!("{}\n", long_trace())).await;
+
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(stats.requests, 1);
+    // The pause it was in is closed, so the trace stays valid.
+    let kinds = kinds_for(&recs, SESSION_STRIDE);
+    assert_eq!(kinds, ["prompt", "tool_start", "tool_end"]);
 }

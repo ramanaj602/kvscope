@@ -112,14 +112,23 @@ enum Cmd {
         /// Start session slots this many seconds apart.
         #[arg(long, default_value_t = 0.0)]
         stagger: f64,
-        /// Stop after this many seconds.
+        /// Start no new requests after this many seconds, then let the ones
+        /// in flight finish (up to --drain).
         #[arg(long)]
         duration: Option<f64>,
+        /// After --duration, wait at most this many seconds for requests in
+        /// flight before abandoning them.
+        #[arg(long, default_value_t = 600.0)]
+        drain: f64,
         /// Give up on a request after this many seconds.
         #[arg(long, default_value_t = 600.0)]
         request_timeout: f64,
-        #[arg(long, default_value_t = 1.0, hide = true)]
-        time_scale: f64,
+        /// Multiply every replayed gap by this. 1.0 (the default) replays
+        /// real pauses. Smaller values compress time the way some
+        /// benchmarks do (0.02 divides pauses by 50); use it to measure what
+        /// compression changes, not for published runs.
+        #[arg(long, default_value_t = 1.0)]
+        pause_scale: f64,
     },
     /// Classify a trace and print where prompt tokens went.
     Analyze {
@@ -224,8 +233,9 @@ async fn main() -> Result<()> {
             token_range,
             stagger,
             duration,
+            drain,
             request_timeout,
-            time_scale,
+            pause_scale,
         } => {
             let cfg = replay::ReplayConfig {
                 endpoints,
@@ -240,14 +250,19 @@ async fn main() -> Result<()> {
                 token_range,
                 stagger: secs(stagger),
                 duration: duration.map(secs),
+                drain: secs(drain),
                 request_timeout: secs(request_timeout),
-                time_scale,
+                pause_scale,
             };
             let log = BufWriter::new(
                 File::create(&out).with_context(|| format!("creating {}", out.display()))?,
             );
             let stats = replay::replay(cfg, open(&traces)?, log).await?;
-            eprintln!("kvscope: wrote {}: {stats:?}", out.display());
+            eprint!(
+                "kvscope: wrote {}\n{}",
+                out.display(),
+                replay::render(&stats)
+            );
             if stats.failed_requests > 0 {
                 eprintln!(
                     "kvscope: warning: {} requests failed; their prompts are in the log but vLLM never computed them",

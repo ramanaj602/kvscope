@@ -2,34 +2,76 @@
 
 **Why did that agent's prefill get recomputed?**
 
-AI agents pause for seconds or minutes on every tool call. Inference
-engines evict KV cache by recency, so a paused agent's cache is often thrown
-away right before the agent comes back for it, and the whole prefix gets
-recomputed. kvscope measures how often that happens.
+AI agents pause on every tool call, for seconds or minutes, and between turns
+while their user reads and types, for minutes to hours. Inference engines
+evict KV cache by recency, so a paused agent's cache is often thrown away
+right before the agent comes back for it, and the whole prefix is computed
+again. kvscope measures how often that happens, and why.
 
-kvscope listens to vLLM's KV-cache events and to an agent harness's tool
-and user-wait events, then labels every recomputed prefill token with a
-cause:
+It reads vLLM's KV-cache events and an agent harness's pause events, and
+labels every recomputed prefill token with one cause:
 
 | Cause | Meaning |
 |---|---|
 | `cold` | The prefix was never cached. |
+| `wrong_replica` | Cached, but on a different replica than the one serving the request. |
 | `tool_pause` | Evicted while its session was waiting on a tool call. |
 | `user_wait` | Evicted while its session was waiting on its user (added after research on public agent traces). |
 | `capacity` | Evicted under general memory pressure. |
-| `wrong_replica` | Cached, but on a different replica than the one serving the request. |
 
-The classifier is small, safe Rust. Its key properties are proved in Lean 4
-for a model of the classifier, and the Rust code is checked against that
-model on random traces: every recomputed token gets exactly one cause, the
-per-cause counts add up to the total, and `tool_pause` and `user_wait` fire
-only when the eviction really happened during that kind of pause of that
-session.
+## How a run works
+
+```sh
+kvscope listen-vllm --replica 0 --endpoint tcp://127.0.0.1:5557 \
+  --replay tcp://127.0.0.1:5558 --out engine-0.jsonl &
+kvscope replay --traces cc-traces.jsonl --endpoint http://127.0.0.1:8000 \
+  --model <model> --concurrency 12 --out harness.jsonl
+kvscope merge --out run.jsonl engine-0.jsonl harness.jsonl
+kvscope analyze run.jsonl
+```
+
+1. `listen-vllm` records each replica's KV-cache events. vLLM needs no code
+   change, only its event publisher turned on.
+2. `replay` is the agent harness. It replays public Claude Code sessions
+   ([SemiAnalysis cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126),
+   Apache-2.0) against vLLM, with their recorded prefix reuse and their real
+   pause lengths, and logs each pause and each request's latency.
+3. `merge` lines the logs up in time and maps each prompt onto the blocks
+   vLLM stored.
+4. `analyze` reports hit tokens and computed tokens by cause, in total and
+   per session.
+
+The full walk-through is in [Running kvscope](docs/running.md).
+
+## What makes the numbers trustworthy
+
+- **Real pauses.** Replays keep the recorded gaps, which can be hours long.
+  Some benchmarks compress time to keep the GPU busy; kvscope can replay
+  that way too (`--pause-scale`), to measure what compression hides, and
+  every log records which way it ran.
+- **No hidden cutoff.** Public traces don't say whether a gap was a tool or
+  the user, so the harness splits main-agent gaps at a cutoff, and `merge
+  --user-wait-after` re-splits one run at any other cutoff. The cutoff only
+  moves tokens between `tool_pause` and `user_wait`; their sum doesn't
+  change. [The agent harness](docs/harness.md) lists what a replay can't
+  reproduce.
+- **One definition of a hit.** Hits and misses come from the engine's KV
+  events, by kvscope's rules, not from the engine's own hit counter, whose
+  definition varies between engines.
+- **Proved rules.** The classifier is small, safe Rust. Its key properties
+  are proved in Lean 4 for a model of the classifier, and the Rust code is
+  checked against that model on random traces: every recomputed token gets
+  exactly one cause, the per-cause counts add up to the total, and
+  `tool_pause` and `user_wait` fire only when the eviction really happened
+  during that kind of pause of that session. [Verification](docs/verification.md)
+  covers that and the rest: Miri, Loom, mutation checks and property tests.
 
 Documentation: [docs/](docs/README.md).
 
-> **Status:** under active development toward v0.1.0 (Dec 31, 2026).
-> This README will be replaced by the full guide at release.
+> **Status:** under active development toward v0.1.0 (December 31, 2026).
+> Done: the classifier and its proofs, the vLLM listener, the agent harness,
+> merge and analyze, all tested against a fake vLLM. Next: the first runs on
+> rented GPUs ([Results](docs/results.md)) and an SSD-tier simulator.
 
 ## Repository layout
 
@@ -46,8 +88,6 @@ docs/               Overview, architecture, classification rules, trace format,
                     the agent harness, running, results, verification
 scripts/            mutation-check.sh
 ```
-
-Coming next: published runs on rented GPUs, and an SSD-tier simulator.
 
 ## Build
 

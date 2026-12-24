@@ -42,7 +42,7 @@ use std::io::BufRead;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 /// One recorded model request.
@@ -181,11 +181,17 @@ pub struct ReplayConfig {
     pub token_range: (u32, u32),
     /// Start session slots this far apart, so they don't move in lockstep.
     pub stagger: Duration,
-    /// Stop everything after this long.
+    /// Stop starting requests after this long, then let the ones in
+    /// flight finish.
     pub duration: Option<Duration>,
+    /// After `duration`, wait at most this long for requests in flight.
+    pub drain: Duration,
     pub request_timeout: Duration,
-    /// Multiply every sleep by this. Tests only; 1.0 otherwise.
-    pub time_scale: f64,
+    /// Multiply every replayed gap by this. 1.0 replays real pauses; 0.02
+    /// divides them by 50, as some benchmarks do to keep clients busy.
+    /// Anything but 1.0 changes what kvscope measures, and the log's
+    /// `replay_meta` record says which scale a run used.
+    pub pause_scale: f64,
 }
 
 /// What the replay did.
@@ -201,6 +207,40 @@ pub struct ReplayStats {
     pub user_waits: u64,
     /// Gaps shortened by `max_gap`.
     pub capped_gaps: u64,
+    /// `duration` ran out and the replay stopped early.
+    pub stopped_early: bool,
+    /// Requests still running when the drain time ran out.
+    pub abandoned_requests: u64,
+    /// Time to first token and time to the last, in microseconds, over
+    /// requests that succeeded.
+    pub ttft_us: Percentiles,
+    pub latency_us: Percentiles,
+}
+
+/// p50, p95 and p99 of a set of durations. All zero when the set is empty.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Percentiles {
+    pub count: u64,
+    pub p50: u64,
+    pub p95: u64,
+    pub p99: u64,
+}
+
+impl Percentiles {
+    pub fn of(mut v: Vec<u64>) -> Self {
+        if v.is_empty() {
+            return Self::default();
+        }
+        v.sort_unstable();
+        // Nearest rank.
+        let at = |q: f64| v[((q * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1];
+        Self {
+            count: v.len() as u64,
+            p50: at(0.50),
+            p95: at(0.95),
+            p99: at(0.99),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -213,7 +253,10 @@ struct Counters {
     tool_pauses: AtomicU64,
     user_waits: AtomicU64,
     capped_gaps: AtomicU64,
+    in_flight: AtomicU64,
     rng: AtomicU64,
+    ttft: Mutex<Vec<u64>>,
+    latency: Mutex<Vec<u64>>,
 }
 
 impl Counters {
@@ -228,6 +271,10 @@ impl Counters {
             tool_pauses: g(&self.tool_pauses),
             user_waits: g(&self.user_waits),
             capped_gaps: g(&self.capped_gaps),
+            stopped_early: false,
+            abandoned_requests: g(&self.in_flight),
+            ttft_us: Percentiles::of(self.ttft.lock().expect("poisoned").clone()),
+            latency_us: Percentiles::of(self.latency.lock().expect("poisoned").clone()),
         }
     }
 }
@@ -246,6 +293,8 @@ struct Ctx {
     http: reqwest::Client,
     log: mpsc::UnboundedSender<String>,
     n: Counters,
+    /// Set when `duration` runs out: start nothing new.
+    stop: watch::Sender<bool>,
 }
 
 impl Ctx {
@@ -281,6 +330,11 @@ impl Ctx {
         self.emit(json!({"kind": k, "t_us": now_us(), "session": session}));
     }
 
+    fn stopped(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    /// Sleep for a replayed gap; returns early if the replay is stopping.
     async fn sleep(&self, secs: f64) {
         let mut d = Duration::from_secs_f64(secs.max(0.0));
         if let Some(cap) = self.cfg.max_gap {
@@ -289,9 +343,13 @@ impl Ctx {
                 self.n.capped_gaps.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let d = d.mul_f64(self.cfg.time_scale);
+        let d = d.mul_f64(self.cfg.pause_scale);
         if !d.is_zero() {
-            tokio::time::sleep(d).await;
+            let mut stop = self.stop.subscribe();
+            tokio::select! {
+                () = tokio::time::sleep(d) => {}
+                _ = stop.wait_for(|s| *s) => {}
+            }
         }
     }
 
@@ -309,6 +367,9 @@ impl Ctx {
 
     /// Send one request and wait for its response.
     async fn send(&self, session: SessionId, seed: u64, block_tokens: u32, r: &Req) {
+        if self.stopped() {
+            return;
+        }
         let out = r.out.max(1);
         let mut blocks = r.hash_ids.len();
         if let Some(max) = self.cfg.max_model_len {
@@ -347,36 +408,65 @@ impl Ctx {
             "{}/v1/completions",
             self.cfg.endpoints[replica as usize].trim_end_matches('/')
         );
+        // Streamed, so the first chunk marks the first token.
         let body = json!({
             "model": self.cfg.model, "prompt": tokens, "max_tokens": out,
-            "min_tokens": out, "ignore_eos": true, "temperature": 0.0, "stream": false,
+            "min_tokens": out, "ignore_eos": true, "temperature": 0.0, "stream": true,
         });
-        let res = self
-            .http
-            .post(&url)
-            .timeout(self.cfg.request_timeout)
-            .json(&body)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status);
+        self.n.in_flight.fetch_add(1, Ordering::Relaxed);
+        let sent = std::time::Instant::now();
+        let sent_us = now_us();
+        let mut ttft = None;
+        let res = async {
+            let mut resp = self
+                .http
+                .post(&url)
+                .timeout(self.cfg.request_timeout)
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?;
+            while let Some(chunk) = resp.chunk().await? {
+                if ttft.is_none() && !chunk.is_empty() {
+                    ttft = Some(sent.elapsed());
+                }
+            }
+            Ok::<_, reqwest::Error>(())
+        }
+        .await;
+        let latency = sent.elapsed();
+        self.n.in_flight.fetch_sub(1, Ordering::Relaxed);
         let ok = match res {
-            Ok(resp) => resp.bytes().await.is_ok(),
+            Ok(()) => true,
             Err(e) => {
                 if self.n.failed_requests.load(Ordering::Relaxed) < 5 {
                     eprintln!("kvscope: request failed: {e}");
                 }
+                self.n.failed_requests.fetch_add(1, Ordering::Relaxed);
                 false
             }
         };
-        if !ok {
-            self.n.failed_requests.fetch_add(1, Ordering::Relaxed);
+        let us = |d: Duration| d.as_micros() as u64;
+        if ok {
+            let ttft = ttft.unwrap_or(latency);
+            self.n.ttft.lock().expect("poisoned").push(us(ttft));
+            self.n.latency.lock().expect("poisoned").push(us(latency));
         }
+        self.emit(json!({
+            "kind": "response", "t_us": now_us(), "session": session, "replica": replica,
+            "sent_us": sent_us, "ok": ok,
+            "ttft_us": ttft.map(us), "latency_us": us(latency),
+            "prompt_tokens": tokens.len(), "output_tokens": out,
+        }));
     }
 
     async fn subagent(&self, session: SessionId, seed: u64, bs: u32, delay: f64, reqs: Vec<Req>) {
         self.sleep(delay).await;
         let mut prev: Option<&Req> = None;
         for r in &reqs {
+            if self.stopped() {
+                break;
+            }
             let gap = prev.map_or(0.0, |p| (r.t - p.end()).max(0.0));
             if gap > 0.0 {
                 self.pause_start(session, PauseKind::Tool, None);
@@ -401,6 +491,9 @@ impl Ctx {
         // An open main-agent pause that contains subagents.
         let mut task_pause = false;
         for stage in stages(&t) {
+            if self.stopped() {
+                break;
+            }
             let delay = prev_end.map_or(0.0, |e| (stage.start() - e).max(0.0));
             match &stage {
                 Stage::Group(group) => {
@@ -451,6 +544,31 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// The replay's summary, as `kvscope replay` prints it.
+pub fn render(s: &ReplayStats) -> String {
+    let ms = |us: u64| us as f64 / 1000.0;
+    let pct = |p: &Percentiles| {
+        format!(
+            "p50 {:.0} ms  p95 {:.0} ms  p99 {:.0} ms",
+            ms(p.p50),
+            ms(p.p95),
+            ms(p.p99)
+        )
+    };
+    let mut out = format!(
+        "sessions          {}\nrequests          {} ({} failed)\nprompt tokens     {} ({} cut by --max-model-len)\npauses            {} tool, {} user wait ({} capped by --max-gap)\ntime to first token  {}\ntime to last token   {}\n",
+        s.sessions, s.requests, s.failed_requests, s.prompt_tokens, s.truncated_tokens,
+        s.tool_pauses, s.user_waits, s.capped_gaps, pct(&s.ttft_us), pct(&s.latency_us),
+    );
+    if s.stopped_early {
+        out.push_str(&format!(
+            "stopped at --duration; {} requests abandoned after --drain\n",
+            s.abandoned_requests
+        ));
+    }
+    out
+}
+
 /// Session ids per trace: room for this many subagents.
 pub const SESSION_STRIDE: u64 = 1 << 20;
 
@@ -483,7 +601,18 @@ where
         cfg,
         log: tx,
         n: Counters::default(),
+        stop: watch::channel(false).0,
     });
+    let c = &ctx.cfg;
+    ctx.emit(json!({
+        "kind": "replay_meta", "t_us": now_us(), "kvscope": env!("CARGO_PKG_VERSION"),
+        "model": c.model, "replicas": c.endpoints.len(), "concurrency": c.concurrency,
+        "routing": format!("{:?}", c.routing).to_lowercase(),
+        "user_wait_after_s": c.user_wait_after.as_secs_f64(),
+        "max_gap_s": c.max_gap.map(|d| d.as_secs_f64()),
+        "pause_scale": c.pause_scale, "max_model_len": c.max_model_len,
+        "skip": c.skip, "limit": c.limit,
+    }));
 
     // Traces are read lazily: a slot takes the next line when it is free.
     let source = Arc::new(Mutex::new((traces.lines(), 0usize, 0usize)));
@@ -493,7 +622,7 @@ where
         let source = Arc::clone(&source);
         slots.spawn(async move {
             ctx.sleep(ctx.cfg.stagger.as_secs_f64() * slot as f64).await;
-            loop {
+            while !ctx.stopped() {
                 let next = {
                     let mut g = source.lock().expect("trace reader poisoned");
                     let (lines, read, started) = &mut *g;
@@ -526,21 +655,48 @@ where
         });
     }
 
-    let all = async {
-        while let Some(r) = slots.join_next().await {
-            r.context("session slot panicked")??;
+    // Run to the end, or until `duration`: then start nothing new and give
+    // requests in flight up to `drain` to finish, so the last requests'
+    // latencies and the engine's last evictions are not cut off.
+    let deadline = ctx.cfg.duration.map(|d| tokio::time::Instant::now() + d);
+    let mut stopped_early = false;
+    loop {
+        let next = match deadline {
+            Some(at) if !stopped_early => tokio::select! {
+                r = slots.join_next() => r,
+                () = tokio::time::sleep_until(at) => {
+                    stopped_early = true;
+                    ctx.stop.send_replace(true);
+                    eprintln!("kvscope: duration reached; letting requests in flight finish");
+                    break;
+                }
+            },
+            _ => slots.join_next().await,
+        };
+        match next {
+            None => break,
+            Some(r) => r.context("session slot panicked")??,
         }
-        anyhow::Ok(())
-    };
-    match ctx.cfg.duration {
-        Some(d) => {
-            if tokio::time::timeout(d, all).await.is_err() {
-                eprintln!("kvscope: duration reached, stopping");
+    }
+    if stopped_early {
+        let drained = tokio::time::timeout(ctx.cfg.drain, async {
+            while let Some(r) = slots.join_next().await {
+                r.context("session slot panicked")??;
+            }
+            anyhow::Ok(())
+        })
+        .await;
+        match drained {
+            Ok(r) => r?,
+            Err(_) => {
+                slots.abort_all();
+                while slots.join_next().await.is_some() {}
+                eprintln!("kvscope: drain time ran out; abandoned requests still in flight");
             }
         }
-        None => all.await?,
     }
-    let stats = ctx.n.snapshot();
+    let mut stats = ctx.n.snapshot();
+    stats.stopped_early = stopped_early;
     drop(ctx);
     writer.await.context("log writer panicked")??;
     Ok(stats)
@@ -575,6 +731,14 @@ mod tests {
             }
             other => panic!("expected a group, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn percentiles_use_nearest_rank() {
+        let p = Percentiles::of((1..=100).collect());
+        assert_eq!((p.count, p.p50, p.p95, p.p99), (100, 50, 95, 99));
+        assert_eq!(Percentiles::of(vec![]), Percentiles::default());
+        assert_eq!(Percentiles::of(vec![7]).p99, 7);
     }
 
     #[test]

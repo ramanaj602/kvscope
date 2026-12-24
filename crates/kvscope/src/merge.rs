@@ -38,6 +38,9 @@ pub struct MergeStats {
     pub new_blocks: u64,
     /// `block_stored` records whose tokens didn't divide into its blocks.
     pub unchained_stores: u64,
+    /// Harness records that aren't trace events (`response`,
+    /// `replay_meta`), read and left out of the trace.
+    pub skipped: u64,
 }
 
 /// The input records merge understands. Trace events pass through.
@@ -87,6 +90,14 @@ enum Input {
         t_us: u64,
         session: SessionId,
     },
+    /// Timing of a replayed request; for latency reports, not the trace.
+    Response {
+        t_us: u64,
+    },
+    /// The settings a replay ran with.
+    ReplayMeta {
+        t_us: u64,
+    },
     #[serde(untagged)]
     Other(Event),
 }
@@ -110,7 +121,9 @@ impl Input {
             | Input::ToolStart { t_us, .. }
             | Input::UserWaitStart { t_us, .. }
             | Input::ToolEnd { t_us, .. }
-            | Input::UserWaitEnd { t_us, .. } => *t_us,
+            | Input::UserWaitEnd { t_us, .. }
+            | Input::Response { t_us }
+            | Input::ReplayMeta { t_us } => *t_us,
             Input::Other(e) => e.t_us(),
         }
     }
@@ -251,6 +264,10 @@ pub fn merge_with(
     for (_, _, _, rec) in all {
         stats.records += 1;
         out.push(match rec {
+            Input::Response { .. } | Input::ReplayMeta { .. } => {
+                stats.skipped += 1;
+                continue;
+            }
             Input::BlockStored {
                 t_us,
                 replica,

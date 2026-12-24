@@ -93,11 +93,32 @@ previous response, then for the recorded gap, before sending its next
 request. `--concurrency N` replays N sessions at once, taking the next trace
 from the file when one ends; `--skip` and `--limit` pick which traces.
 
-Gaps are replayed at their real length, which can be hours. `--max-gap`
-caps them to save GPU time, but it shortens exactly the pauses kvscope is
-meant to measure, so the replay reports how many gaps it capped, and capped
-runs should be labelled as such. `--duration` stops the whole replay after a
-fixed time instead.
+Gaps are replayed at their real length, which can be hours. Two options
+change that, and both shorten exactly the pauses kvscope is meant to
+measure:
+
+- `--max-gap SECS` caps each gap. The replay reports how many it capped.
+- `--pause-scale X` multiplies every gap by X. Some benchmarks compress time
+  this way to keep clients busy; TraceBench, for example, divides recorded
+  pauses by 50 ([Particle](https://particle.ai/blog/tracebench-agentic)).
+  It exists so kvscope can measure what compression does to the causes of
+  recompute (see [Results](results.md#real-time-against-compressed-time)),
+  not for published runs.
+
+The log's first record, `replay_meta`, holds the settings a run used, so a
+capped or compressed run can always be told apart from a real-time one.
+
+`--duration SECS` ends a run at a fixed time: the replay starts no new
+requests after it, ends pauses in progress, and gives requests already
+running up to `--drain` seconds (default 600) to finish. Cutting a run off at
+its last request would miss those requests' timings and the evictions they
+cause. The summary says how many requests, if any, were abandoned when the
+drain time ran out.
+
+Each request is streamed, and the log gets a `response` record after it with
+its time to first token and its total time. The replay prints p50, p95 and
+p99 of both. `merge` skips these records; they are there to join with the
+cause of each request's recompute.
 
 `--routing sticky` (the default) sends every request of a session to one
 replica; `--routing random` spreads requests across replicas, to measure
