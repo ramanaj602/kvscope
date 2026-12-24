@@ -190,6 +190,9 @@ def main():
     server = ThreadingHTTPServer((args.host, args.port), handler(cache, publisher, args.model))
     signal.signal(signal.SIGINT, lambda *_: threading.Thread(target=server.shutdown).start())
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+    print("INFO [gpu_worker.py] Available KV cache memory: 0.01 GiB", file=sys.stderr, flush=True)
+    tokens = int(os.environ.get("FAKE_VLLM_BLOCKS", "256")) * BLOCK
+    print(f"INFO [kv_cache_utils.py] GPU KV cache size: {tokens:,} tokens", file=sys.stderr, flush=True)
     print(f"fake vllm serving {args.model} on {args.host}:{args.port}", file=sys.stderr, flush=True)
     server.serve_forever()
 

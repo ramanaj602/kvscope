@@ -163,6 +163,12 @@ done
 curl -sf "http://127.0.0.1:$HTTP_PORT/health" >/dev/null || { log "vLLM not up after 30 min"; exit 1; }
 log "vLLM is up"
 
+# The cache size decides how much gets evicted as much as the pauses do, so
+# every run records it.
+kv=$(grep -hoE "Available KV cache memory: [0-9.]+ GiB|GPU KV cache size: [0-9,]+ tokens" \
+  "$OUT/vllm.log" | sort -u | paste -sd ';' - || true)
+echo "kv cache: ${kv:-not reported by vLLM}" | tee -a "$OUT/meta.txt" | sed 's/^/  /'
+
 # Started after vLLM is up; the replay endpoint fills in anything published
 # before the listener connected.
 log "starting the listener"
