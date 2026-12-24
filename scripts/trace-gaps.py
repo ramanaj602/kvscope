@@ -12,9 +12,15 @@ rather than trusting them. Gaps are measured per agent, as the replay does:
 - subagent: a gap between two requests of one subagent (a tool call)
 
     trace-gaps.py /workspace/traces.jsonl --plot /workspace/results/gaps.png
+    trace-gaps.py /workspace/tracebench/data/window-*.json.gz
+
+TraceBench window files (.json.gz) are read too. Every gap in them is a tool
+call, so they are reported as one 'tool' line: labelled data for checking
+what a user-wait cutoff does to real tool calls.
 """
 
 import argparse
+import gzip
 import json
 import sys
 
@@ -92,31 +98,48 @@ def describe(name, v, cutoffs):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("traces", help="one JSON trace per line")
+    ap.add_argument("traces", nargs="+",
+                    help="cc-traces (one JSON trace per line) or TraceBench window files")
     ap.add_argument("--cutoffs", default="30,60,120", help="seconds, comma-separated")
     ap.add_argument("--plot", help="write a histogram PNG here (needs matplotlib)")
     args = ap.parse_args()
     cutoffs = [float(c) for c in args.cutoffs.split(",")]
 
-    main_g, task_g, sub_g = [], [], []
+    main_g, task_g, sub_g, tool_g = [], [], [], []
     spans, n = [], 0
-    with open(args.traces) as f:
-        for line in f:
-            if not line.strip():
-                continue
-            t = json.loads(line)
-            m, k, s = gaps(t)
-            main_g += m
-            task_g += k
-            sub_g += s
-            ends = [stage_end(x) for x in stages(t["requests"])]
-            spans.append(max(ends, default=0.0))
-            n += 1
+    for path in args.traces:
+        if path.endswith(".json.gz"):
+            # TraceBench: [nodes, episodes]; a turn is [gap_ms, in, out, node].
+            with gzip.open(path, "rt") as f:
+                _, episodes = json.load(f)
+            for _, turns in episodes:
+                g = [t[0] / 1000 for t in turns[1:]]
+                tool_g += [x for x in g if x > 0]
+                spans.append(sum(g))
+                n += 1
+            continue
+        with open(path) as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                t = json.loads(line)
+                m, k, s = gaps(t)
+                main_g += m
+                task_g += k
+                sub_g += s
+                ends = [stage_end(x) for x in stages(t["requests"])]
+                spans.append(max(ends, default=0.0))
+                n += 1
 
     print(f"{n} sessions; session length p50 {pct(spans, .5) / 60:.1f} min, "
           f"p95 {pct(spans, .95) / 60:.1f} min, max {max(spans, default=0) / 3600:.1f} h")
     for name, v in [("main", main_g), ("task", task_g), ("subagent", sub_g)]:
-        print(describe(name, v, cutoffs))
+        if v or not tool_g:
+            print(describe(name, v, cutoffs))
+    if tool_g:
+        print(describe("tool", tool_g, cutoffs))
+        print("(TraceBench: every gap is a tool call; the share above a cutoff is the")
+        print(" share of real tool calls that cutoff would call user waits.)")
     print(
         "\nFor comparison (docs/classification.md#why-user_wait-exists): Microsoft's\n"
         "GitHub Copilot traces have gaps between model calls within a turn of\n"
@@ -134,7 +157,8 @@ def main():
 
         fig, ax = plt.subplots(figsize=(8, 4.5))
         bins = np.logspace(-2, 5, 71)
-        for name, v in [("main agent", main_g), ("subagent", sub_g), ("waiting on subagents", task_g)]:
+        for name, v in [("main agent", main_g), ("subagent", sub_g),
+                        ("waiting on subagents", task_g), ("TraceBench tool calls", tool_g)]:
             if v:
                 ax.hist(np.clip(v, 1e-2, None), bins=bins, histtype="step", linewidth=1.5,
                         label=f"{name} (n={len(v)})")

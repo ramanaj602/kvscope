@@ -5,7 +5,13 @@
 ## What will be measured
 
 - Real coding-agent sessions replayed against vLLM with prefix caching on,
-  at 4, 12 and 20 concurrent agents.
+  at 4, 12 and 20 concurrent agents, from two public workloads
+  ([why two](harness.md)): SemiAnalysis's cc-traces, for user waits and
+  subagents, and TraceBench, where every gap is a tool call and prefixes
+  are shared across sessions.
+- On cc-traces, how many real tool calls the user-wait cutoff mislabels,
+  measured on TraceBench's labelled tool calls: 8.4% at 30 s, 4.7% at 60 s,
+  2.4% at 120 s.
 - For each run: hit tokens, and computed tokens by cause (`cold`,
   `wrong_replica`, `tool_pause`, `user_wait`, `capacity`).
 - The pause lengths of the replayed workload, within turns and across
@@ -32,6 +38,7 @@ published whichever way it comes out.
 The work after kvscope (keeping paused sessions' cache, prefetching it back
 from SSD) only pays off if tool pauses cause a meaningful share of the
 waste. The gate: if `tool_pause` is **less than 15%** of computed tokens,
+on both workloads,
 that line of work stops, and these results are published as they are.
 `user_wait` is reported alongside, since it points to a different fix.
 

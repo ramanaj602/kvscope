@@ -15,6 +15,7 @@
 #   VLLM_VERSION    vLLM release to install                  (0.35.0)
 #   TRACES_REPO     Hugging Face dataset with the traces     (semianalysisai/cc-traces-weka-062126)
 #   SKIP_TRACES=1   don't download traces
+#   TRACEBENCH_REF  TraceBench release to fetch (a git tag or branch)   (main)
 #
 # Afterwards: scripts/pod-run.sh smoke, then real runs. See docs/running.md.
 
@@ -99,6 +100,26 @@ if [[ ${SKIP_TRACES:-0} != 1 ]]; then
   step "Pause lengths in the traces (check these before any run counts)"
   python "$REPO/scripts/trace-gaps.py" "$WORK/traces.jsonl" \
     --plot "$WORK/results/gaps.png" | tee "$WORK/results/gaps.txt"
+
+  step "TraceBench Agentic (Particle, Apache-2.0)"
+  if [[ ! -d "$WORK/tracebench/.git" ]]; then
+    git clone -q --depth 1 --branch "${TRACEBENCH_REF:-main}" \
+      https://github.com/ParticleAI/tracebench "$WORK/tracebench"
+  fi
+  # Check the window files against the hashes in TraceBench's manifest
+  # (our own check; TraceBench's code is not run).
+  python - "$WORK/tracebench" <<'EOF'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+windows = json.loads((root / "manifest.json").read_text())["windows"]
+bad = [w["window"] for w in windows
+       if hashlib.sha256((root / f"data/window-{w['window']:03d}.json.gz").read_bytes()).hexdigest() != w["sha256"]]
+if bad:
+    sys.exit(f"TraceBench windows {bad} don't match the manifest")
+print(f"{len(windows)} TraceBench windows match the manifest")
+EOF
+  python "$REPO/scripts/trace-gaps.py" "$WORK"/tracebench/data/window-*.json.gz \
+    --plot "$WORK/results/gaps-tracebench.png" | tee "$WORK/results/gaps-tracebench.txt"
 fi
 
 step "Done"

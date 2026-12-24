@@ -75,4 +75,22 @@ for cut, r in reports.items():
     print(f"cutoff {cut:>3}s: tool_pause {c[2]:>6}  user_wait {c[3]:>6}")
 assert reports[30]["computed"][3] > reports[120]["computed"][3], "cutoff had no effect"
 EOF
+# A TraceBench window (made up, in its format): two episodes on a shared
+# root. Every gap is a tool call, so no run of it has a user wait.
+python3 - "$work" <<'EOF'
+import gzip, json, sys
+nodes = [[-1, 1024], [0, 512], [0, 256], [1, 512]]
+episodes = [
+    [0, [[0, 1064, 20, 0], [3000, 1546, 20, 1], [95000, 2078, 20, 3]]],
+    [200, [[0, 1285, 20, 2], [70000, 1550, 20, 1]]],
+]
+with gzip.open(f"{sys.argv[1]}/window-001.json.gz", "wt") as f:
+    json.dump([nodes, episodes], f)
+EOF
+TRACE_FORMAT=tracebench TRACES="$work/window-001.json.gz" FAKE_VLLM_BLOCKS=150 \
+  "$repo/scripts/pod-run.sh" run tb --concurrency 2 --pause-scale 0.01 \
+  >"$work/tb.out" 2>&1 || { cat "$work/tb.out"; exit 1; }
+grep -q "pauses  *3 tool, 0 user wait" "$work/tb.out" || { cat "$work/tb.out"; exit 1; }
+grep -q "prompt tokens  *7523 " "$work/tb.out" || { cat "$work/tb.out"; exit 1; }
+
 echo "pod scripts OK"

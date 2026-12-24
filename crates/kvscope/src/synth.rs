@@ -28,12 +28,29 @@ pub struct Recipe {
     /// Token ids are drawn from `token_lo..token_hi`.
     pub token_lo: u32,
     pub token_hi: u32,
+    /// Tokens after the last whole block, private to this request (fewer
+    /// than `block_tokens`). TraceBench prompts end in such a tail; it can
+    /// never be a cache hit.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tail: u32,
+    /// Picks the tail's tokens; unique per request.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tail_key: u64,
+}
+
+fn is_zero(x: &u32) -> bool {
+    *x == 0
+}
+
+fn is_zero_u64(x: &u64) -> bool {
+    *x == 0
 }
 
 impl Recipe {
     /// The prompt's token ids.
     pub fn tokens(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(self.blocks.len() * self.block_tokens as usize);
+        let mut out =
+            Vec::with_capacity(self.blocks.len() * self.block_tokens as usize + self.tail as usize);
         for &b in &self.blocks {
             push_block(
                 &mut out,
@@ -44,6 +61,16 @@ impl Recipe {
                 self.token_hi,
             );
         }
+        // Keyed apart from every block id (which are below 2^63).
+        let key = self.tail_key | 1 << 63;
+        push_block(
+            &mut out,
+            self.seed,
+            key,
+            self.tail,
+            self.token_lo,
+            self.token_hi,
+        );
         out
     }
 }
@@ -85,6 +112,8 @@ mod tests {
             block_tokens: 64,
             token_lo: 1000,
             token_hi: 31000,
+            tail: 0,
+            tail_key: 0,
         }
     }
 
@@ -96,6 +125,22 @@ mod tests {
         assert_eq!(a[..128], b[..128]);
         assert_ne!(a[128..], b[128..]);
         assert!(a.iter().all(|&t| (1000..31000).contains(&t)));
+    }
+
+    #[test]
+    fn tails_are_private_to_each_request() {
+        let mut a = recipe(7, &[0, 1]);
+        a.tail = 10;
+        a.tail_key = 1;
+        let mut b = a.clone();
+        b.tail_key = 2;
+        let (ta, tb) = (a.tokens(), b.tokens());
+        assert_eq!(ta.len(), 138);
+        assert_eq!(ta[..128], tb[..128]);
+        assert_ne!(ta[128..], tb[128..]);
+        // Recipes without a tail serialize as before.
+        let json = serde_json::to_string(&recipe(7, &[0])).unwrap();
+        assert!(!json.contains("tail"));
     }
 
     #[test]

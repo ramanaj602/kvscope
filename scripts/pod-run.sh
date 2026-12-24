@@ -8,6 +8,8 @@
 #   pod-run.sh smoke                       # ~15 min end-to-end check
 #   pod-run.sh run c12 --concurrency 12    # a real run, named c12
 #   pod-run.sh run c12-x50 --concurrency 12 --pause-scale 0.02
+#   TRACE_FORMAT=tracebench TRACES=/workspace/tracebench/data/window-018.json.gz \
+#     pod-run.sh run tb18-c12 --concurrency 12
 #
 # Arguments after the name go to `kvscope replay` (see `kvscope replay --help`).
 # Each run gets a fresh vLLM, so no cache carries over from the last one.
@@ -17,7 +19,9 @@
 #   MODEL           model vLLM serves                        (Qwen/Qwen3-8B)
 #   MAX_MODEL_LEN   vLLM --max-model-len                     (131072)
 #   GPU_MEM         vLLM --gpu-memory-utilization            (0.90)
-#   TRACES          traces, one per line                     ($WORK/traces.jsonl)
+#   TRACE_FORMAT    cc-traces or tracebench                  (cc-traces)
+#   TRACES          cc-traces file, one trace per line, or a TraceBench window file
+#                   ($WORK/traces.jsonl, or $WORK/tracebench/data/window-001.json.gz)
 #   CUTOFFS         user-wait cutoffs to report, seconds     (30 60 120)
 #   VLLM_ARGS       more arguments for `vllm serve`
 #
@@ -30,7 +34,12 @@ WORK=${WORK:-/workspace}
 MODEL=${MODEL:-Qwen/Qwen3-8B}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}
 GPU_MEM=${GPU_MEM:-0.90}
-TRACES=${TRACES:-$WORK/traces.jsonl}
+TRACE_FORMAT=${TRACE_FORMAT:-cc-traces}
+case $TRACE_FORMAT in
+  cc-traces) TRACES=${TRACES:-$WORK/traces.jsonl} ;;
+  tracebench) TRACES=${TRACES:-$WORK/tracebench/data/window-001.json.gz} ;;
+  *) echo "error: TRACE_FORMAT must be cc-traces or tracebench" >&2; exit 2 ;;
+esac
 read -r -a CUTOFFS <<<"${CUTOFFS:-30 60 120}"
 read -r -a EXTRA_VLLM <<<"${VLLM_ARGS:-}"
 
@@ -44,7 +53,7 @@ EVENTS=tcp://127.0.0.1:5557
 REPLAY=tcp://127.0.0.1:5558
 
 usage() {
-  sed -n '4,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 }
 
@@ -101,7 +110,7 @@ fi
   echo "model: $MODEL"
   echo "max_model_len: $MAX_MODEL_LEN"
   echo "gpu_memory_utilization: $GPU_MEM"
-  echo "traces: $TRACES ($(wc -l <"$TRACES") traces)"
+  echo "traces: $TRACES ($TRACE_FORMAT)"
   echo "replay args: ${replay_args[*]}"
   echo "vllm args: ${EXTRA_VLLM[*]:-}"
   nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null |
@@ -139,7 +148,7 @@ pids+=("$listener")
 sleep 2
 
 log "replaying: ${replay_args[*]}"
-"$KVSCOPE" replay --traces "$TRACES" --endpoint "http://127.0.0.1:$HTTP_PORT" \
+"$KVSCOPE" replay --format "$TRACE_FORMAT" --traces "$TRACES" --endpoint "http://127.0.0.1:$HTTP_PORT" \
   --model "$MODEL" --max-model-len "$MAX_MODEL_LEN" --out "$OUT/harness.jsonl" \
   "${replay_args[@]}" 2>&1 | tee "$OUT/replay.txt"
 

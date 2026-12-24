@@ -32,10 +32,14 @@ kvscope analyze run.jsonl
 
 1. `listen-vllm` records each replica's KV-cache events. vLLM needs no code
    change, only its event publisher turned on.
-2. `replay` is the agent harness. It replays public Claude Code sessions
-   ([SemiAnalysis cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126),
-   Apache-2.0) against vLLM, with their recorded prefix reuse and their real
-   pause lengths, and logs each pause and each request's latency.
+2. `replay` is the agent harness. It replays two public agent workloads
+   against vLLM, with their recorded prefix reuse and their real pause
+   lengths, and logs each pause and each request's latency:
+   [SemiAnalysis cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)
+   (Claude Code sessions, with user waits and subagents) and
+   [TraceBench](https://github.com/ParticleAI/tracebench) (5,000 production
+   coding episodes, where every gap is a known tool call). Both are
+   Apache-2.0.
 3. `merge` lines the logs up in time and maps each prompt onto the blocks
    vLLM stored.
 4. `analyze` reports hit tokens and computed tokens by cause, in total and
@@ -54,8 +58,9 @@ rented GPU, `scripts/pod-setup.sh` and `scripts/pod-run.sh` do all of it.
   the user, so the harness splits main-agent gaps at a cutoff, and `merge
   --user-wait-after` re-splits one run at any other cutoff. The cutoff only
   moves tokens between `tool_pause` and `user_wait`; their sum doesn't
-  change. [The agent harness](docs/harness.md) lists what a replay can't
-  reproduce.
+  change. TraceBench, where every gap is a known tool call, measures how
+  often a cutoff is wrong (4.7% of tool calls at 60 s).
+  [The agent harness](docs/harness.md) lists what a replay can't reproduce.
 - **One definition of a hit.** Hits and misses come from the engine's KV
   events, by kvscope's rules, not from the engine's own hit counter, whose
   definition varies between engines.

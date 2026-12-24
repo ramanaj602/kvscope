@@ -333,3 +333,62 @@ async fn a_stop_cuts_a_long_pause_short() {
     let kinds = kinds_for(&recs, SESSION_STRIDE);
     assert_eq!(kinds, ["prompt", "tool_start", "tool_end"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracebench_episodes_share_prefixes_and_pause_only_for_tools() {
+    // A window: two episodes on one shared 128-token root, each turn with a
+    // private tail; gaps of 2 s and 90 s, both tool calls by construction.
+    let nodes = [(-1i64, 128u64), (0, 64), (0, 64)];
+    let episodes = vec![
+        (0u64, vec![(0u64, 200u64, 4u64, 1i64), (2_000, 200, 4, 1)]),
+        (100, vec![(0, 130, 4, 0), (90_000, 250, 4, 2)]),
+    ];
+    let traces = kvscope::tracebench::convert("window-001", &nodes, &episodes).unwrap();
+    let lines: String = traces
+        .iter()
+        .map(|t| serde_json::to_string(t).unwrap() + "\n")
+        .collect();
+
+    let (url, bodies) = fake_vllm().await;
+    let (stats, recs, text) = run(config(url), lines).await;
+    assert_eq!((stats.sessions, stats.requests), (2, 4));
+    assert_eq!(
+        (stats.tool_pauses, stats.user_waits),
+        (2, 0),
+        "90 s is still a tool call"
+    );
+    assert!(
+        recs.iter().all(|r| r["main"].is_null()),
+        "nothing for --user-wait-after to move"
+    );
+
+    let prompts: Vec<Vec<u64>> = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            b["prompt"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_u64().unwrap())
+                .collect()
+        })
+        .collect();
+    let mut lens: Vec<usize> = prompts.iter().map(Vec::len).collect();
+    lens.sort_unstable();
+    assert_eq!(lens, [130, 200, 200, 250]);
+    // Every prompt starts with the same 128 root tokens, across episodes.
+    assert!(prompts.iter().all(|p| p[..128] == prompts[0][..128]));
+    // The two 200-token prompts share their blocks but not their tails.
+    let two: Vec<_> = prompts.iter().filter(|p| p.len() == 200).collect();
+    assert_eq!(two[0][..192], two[1][..192]);
+    assert_ne!(two[0][192..], two[1][192..]);
+
+    // Re-splitting at any cutoff changes nothing.
+    let input: Box<dyn std::io::BufRead> = Box::new(Cursor::new(text));
+    let (events, _) = merge::merge_with(vec![("h".into(), input)], 16, Some(1)).unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, kvscope_core::Event::UserWaitStart { .. })));
+}

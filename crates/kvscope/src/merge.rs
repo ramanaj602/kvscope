@@ -419,6 +419,8 @@ mod tests {
             block_tokens: 64,
             token_lo: 1000,
             token_hi: 30000,
+            tail: 0,
+            tail_key: 0,
         };
         let toks = recipe.tokens();
         let ids: Vec<u64> = (0..8).collect();
