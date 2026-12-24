@@ -11,6 +11,17 @@ kvscope replay --traces cc-traces.jsonl \
   --max-model-len 131072 --concurrency 12 --out harness.jsonl
 ```
 
+It reads two public workloads, which complement each other:
+
+| | [cc-traces](#input-public-claude-code-traces) (SemiAnalysis) | [TraceBench](#second-input-tracebench) (Particle) |
+|---|---|---|
+| Sessions | Claude Code sessions, across user turns | 5,000 episodes, one user turn each |
+| Tool calls | Mixed with user waits; split by a cutoff | Every gap, by construction |
+| User waits | Yes, at a cutoff | None |
+| Subagents | Yes | Excluded |
+| Sharing across sessions | Lost: block ids are per trace | Kept: one prefix tree per window |
+| License | Apache-2.0 | Apache-2.0 |
+
 ## Input: public Claude Code traces
 
 The harness reads traces in the layout SemiAnalysis publishes as
@@ -30,6 +41,51 @@ per model request:
 These definitions come from SemiAnalysis's conversion code
 ([`proxy_to_weka.py`](https://github.com/SemiAnalysisAI/InferenceX/blob/main/inferencex-e2e/infx/datasets/proxy_to_weka.py)),
 since the dataset card doesn't define the fields.
+
+## Second input: TraceBench
+
+[TraceBench Agentic](https://github.com/ParticleAI/tracebench) holds 5,000
+coding-agent episodes and 122,793 requests from Particle's production
+traffic on one free inference route over six weeks, in 25 time windows.
+Read a window file with `--format tracebench`:
+
+```sh
+kvscope replay --format tracebench \
+  --traces tracebench/data/window-018.json.gz \
+  --endpoint http://127.0.0.1:8000 --model Qwen/Qwen3-8B --out harness.jsonl
+```
+
+Each episode starts at a user message, adds one assistant turn and its tool
+results per request, and ends with a response that calls no tool (its
+[dataset notes](https://github.com/ParticleAI/tracebench/blob/main/docs/DATASET.md)).
+So every gap in an episode is a tool call, and the replay labels them all
+`tool_pause`, with no cutoff. That makes it the check on the cutoff the
+other workload needs. Across all 25 windows, the tool-call gaps are:
+
+| p50 | p90 | p95 | p99 | longest |
+|---|---|---|---|---|
+| 2.6 s | 24 s | 55 s | 235 s | 29 min |
+
+and the share of real tool calls a user-wait cutoff would mislabel as user
+waits is 8.4% at 30 s, 4.7% at 60 s and 2.4% at 120 s.
+
+How a window is replayed:
+
+- **Prompts come from a prefix tree** shared by every episode in the window:
+  a prompt is its node's path from the root, in 64-token blocks, plus a
+  private tail of 0 to 63 tokens. All episodes in a window share one token
+  seed, so a shared prefix (a system prompt, say) is the same tokens in
+  every episode, and sharing across sessions is measured.
+- **Episodes are replayed in order of their recorded start**, closed loop,
+  `--concurrency` at a time. A turn's gap runs from the end of the previous
+  turn, as in the trace.
+- **What it lacks:** waits on the user (episodes are cut at each new user
+  message), subagents (excluded from the episodes; TraceBench's separate 21
+  parallel cases aren't read yet), and gaps over 30 minutes (filtered out).
+
+`pod-setup.sh` downloads it and checks every window file against the
+SHA-256 in TraceBench's manifest with its own code; it doesn't run
+TraceBench's.
 
 ## Prompts
 
@@ -126,7 +182,7 @@ replica; `--routing random` spreads requests across replicas, to measure
 
 ## What the replay can't reproduce
 
-- **Sharing across sessions.** Block ids are local to each trace, so two
+- **Sharing across sessions, in cc-traces.** (TraceBench keeps it.) Block ids are local to each trace, so two
   sessions with the same system prompt look unrelated. Real cross-session
   reuse is higher than the replay's.
 - **Model output in the next prompt.** The model's reply is part of the next

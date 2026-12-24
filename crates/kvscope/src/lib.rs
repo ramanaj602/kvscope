@@ -17,4 +17,5 @@ pub mod listen;
 pub mod merge;
 pub mod replay;
 pub mod synth;
+pub mod tracebench;
 pub mod vllm;

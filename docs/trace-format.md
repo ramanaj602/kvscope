@@ -96,7 +96,7 @@ as in a trace, and `prompt` records in place of requests:
 | `session`, `replica` | As in a trace |
 | `token_ids` | The whole prompt, tokenized with the model's tokenizer |
 | `block_size` | Optional. If absent, merge uses the replica's block size from its stores, then `--block-size` |
-| `synth` | In place of `token_ids`: the recipe `kvscope replay` built the prompt from (`seed`, `blocks`, `block_tokens`, `token_lo`, `token_hi`). Merge rebuilds the tokens from it; see [the harness](harness.md#prompts) |
+| `synth` | In place of `token_ids`: the recipe `kvscope replay` built the prompt from (`seed`, `blocks`, `block_tokens`, `token_lo`, `token_hi`, and for a prompt that ends mid-block, `tail` and `tail_key`). Merge rebuilds the tokens from it; see [the harness](harness.md#prompts) |
 
 `kvscope replay` also writes two records that `merge` reads and leaves out
 of the trace: `replay_meta`, first, with the settings the replay ran with

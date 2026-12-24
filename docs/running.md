@@ -134,7 +134,8 @@ bash pod-setup.sh
 `pod-setup.sh` installs Rust and builds kvscope, installs vLLM in a virtual
 environment, downloads the cc-traces dataset, converts it to one trace per
 line, and prints the traces' pause lengths, with a histogram in
-`results/gaps.png`. Check those against the published numbers before any
+`results/gaps.png`. It also fetches TraceBench, checks its files against
+their published hashes, and prints its tool-call gaps. Check those against the published numbers before any
 run counts. It's safe to run again; each step skips what's done.
 
 `pod-run.sh` does one run: a fresh vLLM with KV events on, the listener, the
@@ -145,6 +146,8 @@ seconds. Run it inside `tmux`, so a dropped SSH connection doesn't end it.
 scripts/pod-run.sh smoke                                    # ~15 min end-to-end check
 scripts/pod-run.sh run c12 --concurrency 12                 # real time
 scripts/pod-run.sh run c12-x50 --concurrency 12 --pause-scale 0.02
+TRACE_FORMAT=tracebench TRACES=/workspace/tracebench/data/window-018.json.gz \
+  scripts/pod-run.sh run tb18-c12 --concurrency 12
 ```
 
 Each run's folder, `results/<name>/`, holds the logs, the merged traces, a

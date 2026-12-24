@@ -36,7 +36,7 @@
 use crate::synth::{self, Recipe};
 use anyhow::{bail, Context, Result};
 use kvscope_core::{PauseKind, ReplicaId, SessionId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +46,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 /// One recorded model request.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Req {
     /// Start, in seconds from the start of the session.
     pub t: f64,
@@ -59,6 +59,13 @@ pub struct Req {
     /// How long the request took, in seconds.
     #[serde(default)]
     pub api_time: f64,
+    /// Prompt tokens after the last whole block, private to this request.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tail: u32,
+}
+
+fn is_zero(x: &u32) -> bool {
+    *x == 0
 }
 
 impl Req {
@@ -68,7 +75,7 @@ impl Req {
 }
 
 /// One entry of a trace's `requests`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Entry {
     /// A main-agent request (`n` normal, `s` streaming).
@@ -80,9 +87,18 @@ pub enum Entry {
 }
 
 /// One recorded session.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Trace {
     pub id: String,
+    /// Traces with the same seed key get the same tokens for the same block
+    /// ids. cc-traces' block ids are local to one trace, so by default the
+    /// key is the trace's id; TraceBench's are shared across a window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_key: Option<String>,
+    /// Every gap is a tool call (TraceBench: an episode is one user turn),
+    /// so no user-wait cutoff applies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_gaps_only: bool,
     /// Tokens per prompt block.
     #[serde(default = "default_block_size")]
     pub block_size: u32,
@@ -254,6 +270,7 @@ struct Counters {
     user_waits: AtomicU64,
     capped_gaps: AtomicU64,
     in_flight: AtomicU64,
+    tail_keys: AtomicU64,
     rng: AtomicU64,
     ttft: Mutex<Vec<u64>>,
     latency: Mutex<Vec<u64>>,
@@ -372,17 +389,22 @@ impl Ctx {
         }
         let out = r.out.max(1);
         let mut blocks = r.hash_ids.len();
+        let mut tail = r.tail;
         if let Some(max) = self.cfg.max_model_len {
-            let fit = (max.saturating_sub(out) / block_tokens.max(1)) as usize;
-            if fit < blocks {
+            let room = max.saturating_sub(out);
+            let whole = blocks as u64 * u64::from(block_tokens);
+            if whole + u64::from(tail) > u64::from(room) {
+                // Keep the first blocks, where reuse happens; drop the tail.
+                let fit = ((room / block_tokens.max(1)) as usize).min(blocks);
                 self.n.truncated_tokens.fetch_add(
-                    ((blocks - fit) as u64) * u64::from(block_tokens),
+                    whole - fit as u64 * u64::from(block_tokens) + u64::from(tail),
                     Ordering::Relaxed,
                 );
                 blocks = fit;
+                tail = 0;
             }
         }
-        if blocks == 0 {
+        if blocks == 0 && tail == 0 {
             return;
         }
         let recipe = Recipe {
@@ -391,6 +413,12 @@ impl Ctx {
             block_tokens,
             token_lo: self.cfg.token_range.0,
             token_hi: self.cfg.token_range.1,
+            tail,
+            tail_key: if tail > 0 {
+                self.n.tail_keys.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                0
+            },
         };
         let tokens = recipe.tokens();
         let replica = self.replica_for(session);
@@ -482,7 +510,7 @@ impl Ctx {
     /// get `base + 1`, `base + 2`, ...
     async fn session(self: &Arc<Self>, t: Trace, base: SessionId) {
         self.n.sessions.fetch_add(1, Ordering::Relaxed);
-        let seed = synth::seed_for(&t.id);
+        let seed = synth::seed_for(t.seed_key.as_deref().unwrap_or(&t.id));
         let bs = t.block_size;
         let cutoff = self.cfg.user_wait_after.as_secs_f64();
         let mut next_sub = base + 1;
@@ -517,8 +545,12 @@ impl Ctx {
                         task_pause = false;
                     }
                     if had_main && delay > 0.0 {
-                        let kind = main_gap_kind(delay, cutoff);
-                        self.pause_start(base, kind, Some(delay));
+                        let (kind, mark) = if t.tool_gaps_only {
+                            (PauseKind::Tool, None)
+                        } else {
+                            (main_gap_kind(delay, cutoff), Some(delay))
+                        };
+                        self.pause_start(base, kind, mark);
                         self.sleep(delay).await;
                         self.pause_end(base, kind);
                     } else {

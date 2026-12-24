@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use kvscope::{analyze, listen, merge, replay};
+use kvscope::{analyze, listen, merge, replay, tracebench};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -64,14 +64,19 @@ enum Cmd {
     },
     /// Replay recorded agent sessions against vLLM and write a harness log.
     ///
-    /// Reads traces in SemiAnalysis's cc-traces (WekaTrace) layout, one JSON
-    /// trace per line, and sends their requests to vLLM's completions API
-    /// with synthetic tokens that keep the recorded prefix reuse. See
-    /// docs/harness.md for how gaps become tool calls and user waits.
+    /// Reads SemiAnalysis's cc-traces (one JSON trace per line) or a
+    /// TraceBench window file, and sends their requests to vLLM's
+    /// completions API with synthetic tokens that keep the recorded prefix
+    /// reuse. See docs/harness.md for how gaps become tool calls and user
+    /// waits.
     Replay {
-        /// Traces, one JSON trace per line.
+        /// Traces: one JSON trace per line (cc-traces), or a TraceBench
+        /// window file such as data/window-001.json.gz.
         #[arg(long)]
         traces: PathBuf,
+        /// What --traces holds.
+        #[arg(long, value_enum, default_value_t = TraceFormat::CcTraces)]
+        format: TraceFormat,
         /// vLLM base URL, e.g. http://127.0.0.1:8000. Repeat once per
         /// replica, in replica-id order.
         #[arg(long = "endpoint", required = true)]
@@ -140,6 +145,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Trace formats `replay` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum TraceFormat {
+    /// SemiAnalysis cc-traces (WekaTrace layout), one trace per line.
+    CcTraces,
+    /// A TraceBench Agentic window file: every gap is a tool call.
+    Tracebench,
 }
 
 fn parse_range(s: &str) -> Result<(u32, u32), String> {
@@ -220,6 +234,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Replay {
             traces,
+            format,
             endpoints,
             model,
             out,
@@ -257,7 +272,18 @@ async fn main() -> Result<()> {
             let log = BufWriter::new(
                 File::create(&out).with_context(|| format!("creating {}", out.display()))?,
             );
-            let stats = replay::replay(cfg, open(&traces)?, log).await?;
+            let source: Box<dyn BufRead + Send> = match format {
+                TraceFormat::CcTraces => Box::new(open(&traces)?),
+                TraceFormat::Tracebench => {
+                    let mut lines = Vec::new();
+                    for t in tracebench::load_window(&traces)? {
+                        serde_json::to_writer(&mut lines, &t)?;
+                        lines.push(b'\n');
+                    }
+                    Box::new(Cursor::new(lines))
+                }
+            };
+            let stats = replay::replay(cfg, source, log).await?;
             eprint!(
                 "kvscope: wrote {}\n{}",
                 out.display(),

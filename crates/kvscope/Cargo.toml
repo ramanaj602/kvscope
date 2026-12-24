@@ -18,6 +18,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "io-util", "fs"] }
 zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "tcp-transport", "ipc-transport"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
+flate2 = "1.1.11"
 
 [lints]
 workspace = true
