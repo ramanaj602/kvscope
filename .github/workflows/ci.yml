@@ -42,6 +42,23 @@ jobs:
       - name: Multi-process shared-memory demo
         run: cargo run --release -p mrmw-ring --example shm_demo
 
+  pod-scripts:
+    name: pod scripts (fake vLLM)
+    # The GPU-pod scripts end to end, with a stand-in for vLLM that speaks its
+    # HTTP API and KV-event stream, so a broken script shows up here rather
+    # than on a rented GPU.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pyzmq msgpack pyarrow shellcheck-py
+      - run: shellcheck scripts/pod-setup.sh scripts/pod-run.sh scripts/test-pod-scripts.sh
+      - run: cargo build --release -p kvscope
+      - run: scripts/test-pod-scripts.sh
+
   msrv:
     name: minimum supported Rust (1.80, libraries)
     runs-on: ubuntu-latest
