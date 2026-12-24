@@ -41,7 +41,8 @@ kvscope analyze run.jsonl
 4. `analyze` reports hit tokens and computed tokens by cause, in total and
    per session.
 
-The full walk-through is in [Running kvscope](docs/running.md).
+The full walk-through is in [Running kvscope](docs/running.md). On a
+rented GPU, `scripts/pod-setup.sh` and `scripts/pod-run.sh` do all of it.
 
 ## What makes the numbers trustworthy
 
@@ -86,7 +87,8 @@ crates/kvscope/     The kvscope command: listen-vllm, replay (the agent harness)
 proofs/             Lean 4 model of the classifier and its proofs
 docs/               Overview, architecture, classification rules, trace format,
                     the agent harness, running, results, verification
-scripts/            mutation-check.sh
+scripts/            pod-setup.sh and pod-run.sh (runs on a rented GPU), a fake vLLM
+                    to test them, trace tools, mutation-check.sh
 ```
 
 ## Build
