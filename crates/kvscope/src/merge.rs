@@ -20,6 +20,7 @@
 //! Records are ordered by `t_us`; records with equal times keep the order
 //! of the files on the command line and of lines within each file.
 
+use crate::synth::Recipe;
 use anyhow::{bail, Context, Result};
 use kvscope_core::{BlockHash, Event, ReplicaId, SessionId};
 use serde::Deserialize;
@@ -37,6 +38,9 @@ pub struct MergeStats {
     pub new_blocks: u64,
     /// `block_stored` records whose tokens didn't divide into its blocks.
     pub unchained_stores: u64,
+    /// Harness records that aren't trace events (`response`,
+    /// `replay_meta`), read and left out of the trace.
+    pub skipped: u64,
 }
 
 /// The input records merge understands. Trace events pass through.
@@ -58,18 +62,68 @@ enum Input {
         t_us: u64,
         session: SessionId,
         replica: ReplicaId,
+        #[serde(default)]
         token_ids: Vec<u32>,
+        /// In place of `token_ids`: how to rebuild them (from `kvscope replay`).
+        #[serde(default)]
+        synth: Option<Recipe>,
         #[serde(default)]
         block_size: Option<u32>,
+    },
+    ToolStart {
+        t_us: u64,
+        session: SessionId,
+        #[serde(flatten)]
+        gap: MainGap,
+    },
+    UserWaitStart {
+        t_us: u64,
+        session: SessionId,
+        #[serde(flatten)]
+        gap: MainGap,
+    },
+    ToolEnd {
+        t_us: u64,
+        session: SessionId,
+    },
+    UserWaitEnd {
+        t_us: u64,
+        session: SessionId,
+    },
+    /// Timing of a replayed request; for latency reports, not the trace.
+    Response {
+        t_us: u64,
+    },
+    /// The settings a replay ran with.
+    ReplayMeta {
+        t_us: u64,
     },
     #[serde(untagged)]
     Other(Event),
 }
 
+/// Marks a pause the harness labelled from a main-agent gap alone, so
+/// `--user-wait-after` may label it again.
+#[derive(Debug, Default, Deserialize)]
+struct MainGap {
+    #[serde(default)]
+    main: bool,
+    /// The recorded gap the pause replays.
+    #[serde(default)]
+    gap_us: Option<u64>,
+}
+
 impl Input {
     fn t_us(&self) -> u64 {
         match self {
-            Input::BlockStored { t_us, .. } | Input::Prompt { t_us, .. } => *t_us,
+            Input::BlockStored { t_us, .. }
+            | Input::Prompt { t_us, .. }
+            | Input::ToolStart { t_us, .. }
+            | Input::UserWaitStart { t_us, .. }
+            | Input::ToolEnd { t_us, .. }
+            | Input::UserWaitEnd { t_us, .. }
+            | Input::Response { t_us }
+            | Input::ReplayMeta { t_us } => *t_us,
             Input::Other(e) => e.t_us(),
         }
     }
@@ -176,6 +230,18 @@ pub fn merge(
     inputs: Vec<(String, Box<dyn BufRead>)>,
     default_block_size: u32,
 ) -> Result<(Vec<Event>, MergeStats)> {
+    merge_with(inputs, default_block_size, None)
+}
+
+/// [`merge`], and if `user_wait_after_us` is set, label every main-agent
+/// pause the harness marked (`"main":true` with `gap_us`) again: a user
+/// wait if its recorded gap is at least the cutoff, a tool call otherwise.
+/// One GPU run can then be reported at several cutoffs.
+pub fn merge_with(
+    inputs: Vec<(String, Box<dyn BufRead>)>,
+    default_block_size: u32,
+    user_wait_after_us: Option<u64>,
+) -> Result<(Vec<Event>, MergeStats)> {
     let mut all: Vec<(u64, usize, usize, Input)> = Vec::new();
     for (f, (name, r)) in inputs.into_iter().enumerate() {
         for (l, rec) in read_inputs(r, &name)?.into_iter().enumerate() {
@@ -186,10 +252,22 @@ pub fn merge(
 
     let mut chain = BlockChain::default();
     let mut stats = MergeStats::default();
+    // Sessions whose open pause was labelled again, and its new kind.
+    let mut relabelled: HashMap<SessionId, bool> = HashMap::new();
+    let relabel = |gap: &MainGap, was_user: bool| -> bool {
+        match (user_wait_after_us, gap.main, gap.gap_us) {
+            (Some(cut), true, Some(g)) => g >= cut,
+            _ => was_user,
+        }
+    };
     let mut out = Vec::with_capacity(all.len());
     for (_, _, _, rec) in all {
         stats.records += 1;
         out.push(match rec {
+            Input::Response { .. } | Input::ReplayMeta { .. } => {
+                stats.skipped += 1;
+                continue;
+            }
             Input::BlockStored {
                 t_us,
                 replica,
@@ -209,13 +287,36 @@ pub fn merge(
                     blocks,
                 }
             }
+            Input::ToolStart { t_us, session, gap } => {
+                let user = relabel(&gap, false);
+                relabelled.insert(session, user);
+                pause_start(t_us, session, user)
+            }
+            Input::UserWaitStart { t_us, session, gap } => {
+                let user = relabel(&gap, true);
+                relabelled.insert(session, user);
+                pause_start(t_us, session, user)
+            }
+            Input::ToolEnd { t_us, session } => {
+                let user = relabelled.remove(&session).unwrap_or(false);
+                pause_end(t_us, session, user)
+            }
+            Input::UserWaitEnd { t_us, session } => {
+                let user = relabelled.remove(&session).unwrap_or(true);
+                pause_end(t_us, session, user)
+            }
             Input::Prompt {
                 t_us,
                 session,
                 replica,
                 token_ids,
+                synth,
                 block_size,
             } => {
+                let token_ids = match synth {
+                    Some(r) => r.tokens(),
+                    None => token_ids,
+                };
                 let bs = block_size
                     .or_else(|| chain.block_size.get(&replica).copied())
                     .unwrap_or(default_block_size);
@@ -239,6 +340,22 @@ pub fn merge(
         });
     }
     Ok((out, stats))
+}
+
+fn pause_start(t_us: u64, session: SessionId, user: bool) -> Event {
+    if user {
+        Event::UserWaitStart { t_us, session }
+    } else {
+        Event::ToolStart { t_us, session }
+    }
+}
+
+fn pause_end(t_us: u64, session: SessionId, user: bool) -> Event {
+    if user {
+        Event::UserWaitEnd { t_us, session }
+    } else {
+        Event::ToolEnd { t_us, session }
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +407,38 @@ mod tests {
         assert_eq!(r.hit_tokens, 2);
         assert_eq!(r.computed_for(kvscope_core::Cause::ToolPause), 2);
         assert_eq!(r.computed_for(kvscope_core::Cause::Cold), 3);
+    }
+
+    #[test]
+    fn synthetic_prompts_match_what_vllm_stored() {
+        // The harness logs a recipe; vLLM stored the tokens it was sent, in
+        // 16-token blocks.
+        let recipe = Recipe {
+            seed: 3,
+            blocks: vec![0, 1],
+            block_tokens: 64,
+            token_lo: 1000,
+            token_hi: 30000,
+        };
+        let toks = recipe.tokens();
+        let ids: Vec<u64> = (0..8).collect();
+        let store = serde_json::json!({"kind":"block_stored","t_us":10,"replica":0,
+            "blocks": ids, "parent": null, "token_ids": toks, "block_size": 16});
+        let prompt = serde_json::json!({"kind":"prompt","t_us":20,"session":1,"replica":0,
+            "synth": recipe});
+        let (events, stats) = merge(
+            vec![
+                input("e", &store.to_string()),
+                input("h", &prompt.to_string()),
+            ],
+            16,
+        )
+        .unwrap();
+        assert_eq!((stats.matched_blocks, stats.new_blocks), (8, 0));
+        let Event::Request { blocks, .. } = &events[1] else {
+            panic!()
+        };
+        assert_eq!(blocks, &ids);
     }
 
     #[test]

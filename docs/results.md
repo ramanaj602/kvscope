@@ -11,8 +11,21 @@
 - The pause lengths of the replayed workload, within turns and across
   turns, compared with the published measurements in
   [classification](classification.md#why-user_wait-exists).
-- Alongside: time to first token on resumed turns versus new sessions, and
-  throughput, from the engine's own metrics.
+- Alongside: time to first token and total time per request, from the
+  replay's own `response` records, and throughput.
+
+## Real time against compressed time
+
+Some agentic benchmarks divide recorded pauses to keep clients busy;
+TraceBench divides them by 50 ([Particle](https://particle.ai/blog/tracebench-agentic)).
+If evictions during pauses are a large share of recompute, compressing time
+should hide most of them, and a benchmark built that way would reward
+changes that don't help real agents.
+
+The planned comparison: the same traces, the same concurrency and the same
+engine settings, replayed with `--pause-scale 1` and `--pause-scale 0.02`,
+reporting the cause breakdown and time to first token of each. The result is
+published whichever way it comes out.
 
 ## The go/no-go gate
 

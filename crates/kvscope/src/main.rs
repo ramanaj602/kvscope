@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use kvscope::{analyze, listen, merge};
+use kvscope::{analyze, listen, merge, replay};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -56,6 +56,79 @@ enum Cmd {
         /// Block size for prompts whose replica has stored no blocks yet.
         #[arg(long, default_value_t = 16)]
         block_size: u32,
+        /// Split the main-agent pauses `kvscope replay` recorded at this
+        /// cutoff instead of the one it ran with: a gap of at least this many
+        /// seconds is a wait on the user, a shorter one a tool call.
+        #[arg(long)]
+        user_wait_after: Option<f64>,
+    },
+    /// Replay recorded agent sessions against vLLM and write a harness log.
+    ///
+    /// Reads traces in SemiAnalysis's cc-traces (WekaTrace) layout, one JSON
+    /// trace per line, and sends their requests to vLLM's completions API
+    /// with synthetic tokens that keep the recorded prefix reuse. See
+    /// docs/harness.md for how gaps become tool calls and user waits.
+    Replay {
+        /// Traces, one JSON trace per line.
+        #[arg(long)]
+        traces: PathBuf,
+        /// vLLM base URL, e.g. http://127.0.0.1:8000. Repeat once per
+        /// replica, in replica-id order.
+        #[arg(long = "endpoint", required = true)]
+        endpoints: Vec<String>,
+        /// Model name as vLLM serves it.
+        #[arg(long)]
+        model: String,
+        /// Harness log to write.
+        #[arg(long)]
+        out: PathBuf,
+        /// Sessions replayed at once.
+        #[arg(long, default_value_t = 4)]
+        concurrency: usize,
+        /// Traces to skip at the start of the file.
+        #[arg(long, default_value_t = 0)]
+        skip: usize,
+        /// Most traces to replay.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// How requests are spread over replicas.
+        #[arg(long, value_enum, default_value_t = replay::Routing::Sticky)]
+        routing: replay::Routing,
+        /// A main-agent gap of at least this many seconds, with no subagents
+        /// in it, is a wait on the user; a shorter one is a tool call.
+        #[arg(long, default_value_t = 60.0)]
+        user_wait_after: f64,
+        /// Cap every replayed gap at this many seconds. Off by default:
+        /// capping shortens the real pauses kvscope is meant to measure.
+        #[arg(long)]
+        max_gap: Option<f64>,
+        /// vLLM's --max-model-len. Longer prompts keep their first blocks.
+        #[arg(long)]
+        max_model_len: Option<u32>,
+        /// Synthetic token ids are drawn from LO..HI; keep HI under the
+        /// model's vocabulary size.
+        #[arg(long, value_parser = parse_range, default_value = "1000..30000")]
+        token_range: (u32, u32),
+        /// Start session slots this many seconds apart.
+        #[arg(long, default_value_t = 0.0)]
+        stagger: f64,
+        /// Start no new requests after this many seconds, then let the ones
+        /// in flight finish (up to --drain).
+        #[arg(long)]
+        duration: Option<f64>,
+        /// After --duration, wait at most this many seconds for requests in
+        /// flight before abandoning them.
+        #[arg(long, default_value_t = 600.0)]
+        drain: f64,
+        /// Give up on a request after this many seconds.
+        #[arg(long, default_value_t = 600.0)]
+        request_timeout: f64,
+        /// Multiply every replayed gap by this. 1.0 (the default) replays
+        /// real pauses. Smaller values compress time the way some
+        /// benchmarks do (0.02 divides pauses by 50); use it to measure what
+        /// compression changes, not for published runs.
+        #[arg(long, default_value_t = 1.0)]
+        pause_scale: f64,
     },
     /// Classify a trace and print where prompt tokens went.
     Analyze {
@@ -67,6 +140,16 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+fn parse_range(s: &str) -> Result<(u32, u32), String> {
+    let (lo, hi) = s.split_once("..").ok_or("expected LO..HI")?;
+    let p = |x: &str| x.trim().parse::<u32>().map_err(|e| e.to_string());
+    Ok((p(lo)?, p(hi)?))
+}
+
+fn secs(s: f64) -> Duration {
+    Duration::from_secs_f64(s.max(0.0))
 }
 
 fn open(p: &PathBuf) -> Result<BufReader<File>> {
@@ -111,6 +194,7 @@ async fn main() -> Result<()> {
             inputs,
             out,
             block_size,
+            user_wait_after,
         } => {
             let readers = inputs
                 .iter()
@@ -121,7 +205,8 @@ async fn main() -> Result<()> {
                     ))
                 })
                 .collect::<Result<_>>()?;
-            let (events, stats) = merge::merge(readers, block_size)?;
+            let cut = user_wait_after.map(|s| (s.max(0.0) * 1e6).round() as u64);
+            let (events, stats) = merge::merge_with(readers, block_size, cut)?;
             let mut w = BufWriter::new(
                 File::create(&out).with_context(|| format!("creating {}", out.display()))?,
             );
@@ -132,6 +217,58 @@ async fn main() -> Result<()> {
                 events.len(),
                 out.display()
             );
+        }
+        Cmd::Replay {
+            traces,
+            endpoints,
+            model,
+            out,
+            concurrency,
+            skip,
+            limit,
+            routing,
+            user_wait_after,
+            max_gap,
+            max_model_len,
+            token_range,
+            stagger,
+            duration,
+            drain,
+            request_timeout,
+            pause_scale,
+        } => {
+            let cfg = replay::ReplayConfig {
+                endpoints,
+                model,
+                concurrency,
+                skip,
+                limit,
+                routing,
+                user_wait_after: secs(user_wait_after),
+                max_gap: max_gap.map(secs),
+                max_model_len,
+                token_range,
+                stagger: secs(stagger),
+                duration: duration.map(secs),
+                drain: secs(drain),
+                request_timeout: secs(request_timeout),
+                pause_scale,
+            };
+            let log = BufWriter::new(
+                File::create(&out).with_context(|| format!("creating {}", out.display()))?,
+            );
+            let stats = replay::replay(cfg, open(&traces)?, log).await?;
+            eprint!(
+                "kvscope: wrote {}\n{}",
+                out.display(),
+                replay::render(&stats)
+            );
+            if stats.failed_requests > 0 {
+                eprintln!(
+                    "kvscope: warning: {} requests failed; their prompts are in the log but vLLM never computed them",
+                    stats.failed_requests
+                );
+            }
         }
         Cmd::Analyze {
             trace,

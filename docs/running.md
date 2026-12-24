@@ -71,15 +71,26 @@ A run is recorded as separate logs, then merged into one trace:
    It runs until Ctrl-C (or `--idle-exit-secs N`) and then prints what it
    saw, including any batches it could not recover.
 
-3. **Run the agents** with the harness writing a [harness log](trace-format.md#harness-logs):
-   tool starts and ends, and each prompt's token ids. Stamp each prompt
-   with the time the request is **sent**, before vLLM computes it. vLLM
-   reports storing the prompt's blocks during its prefill; a prompt stamped
-   at completion sorts after those stores and its own blocks look like
-   cache hits.
+3. **Run the agents.** `kvscope replay` replays recorded Claude Code
+   sessions against vLLM and writes the [harness log](trace-format.md#harness-logs);
+   [The agent harness](harness.md) explains how it turns the recorded gaps
+   into tool calls and user waits.
 
-   > **Not yet written.** The agent harness and the hardware and models used
-   > for the published results.
+   ```sh
+   target/release/kvscope replay --traces cc-traces.jsonl \
+     --endpoint http://gpu-host:8000 --model <model> \
+     --max-model-len <vLLM's max-model-len> --concurrency 12 \
+     --out harness.jsonl
+   ```
+
+   Another harness can write the log itself: tool and user-wait starts and
+   ends, and each prompt's token ids. Stamp each prompt with the time the
+   request is **sent**, before vLLM computes it. vLLM reports storing the
+   prompt's blocks during its prefill; a prompt stamped at completion sorts
+   after those stores and its own blocks look like cache hits.
+
+   > **Not yet written.** The hardware and models used for the published
+   > results.
 
 4. **Merge** the engine logs and the harness log into one trace:
 
@@ -89,7 +100,8 @@ A run is recorded as separate logs, then merged into one trace:
 
    Merge orders records by time and turns each prompt into a `request` by
    matching its tokens, block by block, against the blocks vLLM reported
-   storing.
+   storing. `--user-wait-after SECS` re-splits the replay's main-agent
+   pauses at another cutoff ([why](harness.md#pauses)).
 
 The engine logs and the harness log are time-aligned by their timestamps,
 so the listener and the harness should run on the same machine, or on
