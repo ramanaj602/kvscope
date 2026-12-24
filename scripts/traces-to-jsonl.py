@@ -68,7 +68,8 @@ def inputs(paths):
             yield from sorted(
                 q for q in p.rglob("*")
                 if q.suffix.lower() in {".parquet", ".jsonl", ".json"}
-                and not q.name.startswith(".")
+                # Skip hidden files and folders, such as Hugging Face's .cache.
+                and not any(part.startswith(".") for part in q.relative_to(p).parts)
             )
         else:
             yield p

@@ -91,7 +91,12 @@ class Publisher(threading.Thread):
         self.q = queue.Queue()
         self.ctx = zmq.Context()
         self.pub = self.ctx.socket(zmq.PUB)
-        self.pub.bind(endpoint.replace("*", "0.0.0.0"))
+        # As vLLM does: bind only a wildcard address; connect to any other,
+        # expecting the subscriber to bind.
+        if "*" in endpoint or "::" in endpoint or not endpoint.startswith("tcp://"):
+            self.pub.bind(endpoint.replace("*", "0.0.0.0"))
+        else:
+            self.pub.connect(endpoint)
         self.router = None
         if replay_endpoint:
             self.router = self.ctx.socket(zmq.ROUTER)
