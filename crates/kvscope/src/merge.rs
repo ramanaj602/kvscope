@@ -41,6 +41,13 @@ pub struct MergeStats {
     /// Harness records that aren't trace events (`response`,
     /// `replay_meta`), read and left out of the trace.
     pub skipped: u64,
+    /// Replayed requests that failed (a `response` with `ok: false`). Their
+    /// prompts are in the trace, but vLLM may not have computed all of them.
+    pub failed_requests: u64,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The input records merge understands. Trace events pass through.
@@ -93,6 +100,8 @@ enum Input {
     /// Timing of a replayed request; for latency reports, not the trace.
     Response {
         t_us: u64,
+        #[serde(default = "yes")]
+        ok: bool,
     },
     /// The settings a replay ran with.
     ReplayMeta {
@@ -122,7 +131,7 @@ impl Input {
             | Input::UserWaitStart { t_us, .. }
             | Input::ToolEnd { t_us, .. }
             | Input::UserWaitEnd { t_us, .. }
-            | Input::Response { t_us }
+            | Input::Response { t_us, .. }
             | Input::ReplayMeta { t_us } => *t_us,
             Input::Other(e) => e.t_us(),
         }
@@ -264,7 +273,14 @@ pub fn merge_with(
     for (_, _, _, rec) in all {
         stats.records += 1;
         out.push(match rec {
-            Input::Response { .. } | Input::ReplayMeta { .. } => {
+            Input::Response { ok, .. } => {
+                stats.skipped += 1;
+                if !ok {
+                    stats.failed_requests += 1;
+                }
+                continue;
+            }
+            Input::ReplayMeta { .. } => {
                 stats.skipped += 1;
                 continue;
             }

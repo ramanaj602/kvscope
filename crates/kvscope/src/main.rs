@@ -123,10 +123,13 @@ enum Cmd {
         duration: Option<f64>,
         /// After --duration, wait at most this many seconds for requests in
         /// flight before abandoning them.
-        #[arg(long, default_value_t = 600.0)]
+        #[arg(long, default_value_t = 1800.0)]
         drain: f64,
-        /// Give up on a request after this many seconds.
-        #[arg(long, default_value_t = 600.0)]
+        /// Give up on a request after this many seconds, counting the whole
+        /// streamed response. Generous on purpose: with long prompts and many
+        /// agents on one GPU, requests can queue for many minutes, and a
+        /// slow request should count as slow, not as failed.
+        #[arg(long, default_value_t = 1800.0)]
         request_timeout: f64,
         /// Multiply every replayed gap by this. 1.0 (the default) replays
         /// real pauses. Smaller values compress time the way some
@@ -291,7 +294,7 @@ async fn main() -> Result<()> {
             );
             if stats.failed_requests > 0 {
                 eprintln!(
-                    "kvscope: warning: {} requests failed; their prompts are in the log but vLLM never computed them",
+                    "kvscope: warning: {} requests failed (see the response records). Their prompts are in the log, but vLLM may have computed only part of them before the replay gave up, so the run's recompute figures are approximate for those requests",
                     stats.failed_requests
                 );
             }

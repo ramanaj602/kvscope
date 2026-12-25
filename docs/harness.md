@@ -166,7 +166,13 @@ capped or compressed run can always be told apart from a real-time one.
 
 `--duration SECS` ends a run at a fixed time: the replay starts no new
 requests after it, ends pauses in progress, and gives requests already
-running up to `--drain` seconds (default 600) to finish. Cutting a run off at
+running up to `--drain` seconds (default 1800) to finish.
+
+Each request may take up to `--request-timeout` seconds (default 1800),
+counting the whole streamed response. With long prompts and several agents
+on one GPU, requests can queue for many minutes: on an L40S with 4
+cc-traces sessions, 8 of 154 requests hit an earlier 600-second limit. A
+request that times out is logged with its reason and counted by `merge`. Cutting a run off at
 its last request would miss those requests' timings and the evictions they
 cause. The summary says how many requests, if any, were abandoned when the
 drain time ran out.

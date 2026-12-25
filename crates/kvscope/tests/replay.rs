@@ -392,3 +392,61 @@ async fn tracebench_episodes_share_prefixes_and_pause_only_for_tools() {
         .iter()
         .any(|e| matches!(e, kvscope_core::Event::UserWaitStart { .. })));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_past_its_timeout_is_named_and_counted() {
+    // What happened on the L40S: requests queued past --request-timeout,
+    // which reqwest reported only as "error decoding response body".
+    let (url, _) = fake_vllm_after(Duration::from_secs(3)).await;
+    let mut cfg = config(url);
+    cfg.request_timeout = Duration::from_millis(300);
+    cfg.limit = Some(1);
+    let one =
+        r#"{"id":"t","requests":[{"t":0,"type":"n","in":64,"out":1,"hash_ids":[1],"api_time":0}]}"#;
+    let (stats, recs, text) = run(cfg, format!("{one}\n")).await;
+
+    assert_eq!(stats.failed_requests, 1);
+    let resp = recs.iter().find(|r| r["kind"] == "response").unwrap();
+    assert_eq!(resp["ok"], false);
+    let why = resp["error"].as_str().unwrap();
+    assert!(why.starts_with("timed out after"), "{why}");
+
+    let input: Box<dyn std::io::BufRead> = Box::new(Cursor::new(text));
+    let (_, merged) = merge::merge_with(vec![("h".into(), input)], 16, None).unwrap();
+    assert_eq!(merged.failed_requests, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timeout_while_the_response_streams_is_named_too() {
+    // Headers and a first chunk at once, then silence: the timeout strikes
+    // mid-body, the case reqwest calls "error decoding response body".
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let _ = s.read(&mut buf).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {}\n\n";
+                s.write_all(head.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            });
+        }
+    });
+    let mut cfg = config(url);
+    cfg.request_timeout = Duration::from_millis(400);
+    cfg.limit = Some(1);
+    let one =
+        r#"{"id":"t","requests":[{"t":0,"type":"n","in":64,"out":1,"hash_ids":[1],"api_time":0}]}"#;
+    let (stats, recs, _) = run(cfg, format!("{one}\n")).await;
+
+    assert_eq!(stats.failed_requests, 1);
+    let resp = recs.iter().find(|r| r["kind"] == "response").unwrap();
+    let why = resp["error"].as_str().unwrap();
+    assert!(why.starts_with("timed out after"), "{why}");
+    assert!(
+        resp["ttft_us"].as_u64().is_some(),
+        "the first chunk did arrive"
+    );
+}
