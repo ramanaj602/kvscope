@@ -104,8 +104,13 @@ of the trace: `replay_meta`, first, with the settings the replay ran with
 `response` after each request:
 
 ```json
-{"kind":"response","t_us":3412000,"session":1048576,"replica":0,"sent_us":3000000,"ok":true,"ttft_us":180000,"latency_us":412000,"prompt_tokens":128,"output_tokens":5}
+{"kind":"response","t_us":3412000,"session":1048576,"replica":0,"sent_us":3000000,"ok":true,"ttft_us":180000,"latency_us":412000,"prompt_tokens":128,"output_tokens":5,"error":null}
 ```
+
+A failed request has `"ok":false` and, in `error`, the reason, such as
+`timed out after 1800 s (--request-timeout)`. `merge` counts them as
+`failed_requests`: their prompts stay in the trace, but vLLM may have
+computed only part of them.
 
 Pause records from `kvscope replay` can carry two more fields. A pause it
 labelled from a main-agent gap alone has `"main":true` and `gap_us`, the

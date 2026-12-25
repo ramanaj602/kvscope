@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod analyze;
+pub mod calibrate;
 pub mod engine;
 pub mod listen;
 pub mod merge;

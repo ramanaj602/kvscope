@@ -444,34 +444,18 @@ impl Ctx {
         self.n.in_flight.fetch_add(1, Ordering::Relaxed);
         let sent = std::time::Instant::now();
         let sent_us = now_us();
-        let mut ttft = None;
-        let res = async {
-            let mut resp = self
-                .http
-                .post(&url)
-                .timeout(self.cfg.request_timeout)
-                .json(&body)
-                .send()
-                .await?
-                .error_for_status()?;
-            while let Some(chunk) = resp.chunk().await? {
-                if ttft.is_none() && !chunk.is_empty() {
-                    ttft = Some(sent.elapsed());
-                }
-            }
-            Ok::<_, reqwest::Error>(())
-        }
-        .await;
+        let (res, ttft) = stream(&self.http, &url, &body, self.cfg.request_timeout, sent).await;
         let latency = sent.elapsed();
         self.n.in_flight.fetch_sub(1, Ordering::Relaxed);
-        let ok = match res {
-            Ok(()) => true,
+        let (ok, error) = match res {
+            Ok(()) => (true, None),
             Err(e) => {
+                let why = failure(&e, self.cfg.request_timeout);
                 if self.n.failed_requests.load(Ordering::Relaxed) < 5 {
-                    eprintln!("kvscope: request failed: {e}");
+                    eprintln!("kvscope: request failed: {why}");
                 }
                 self.n.failed_requests.fetch_add(1, Ordering::Relaxed);
-                false
+                (false, Some(why))
             }
         };
         let us = |d: Duration| d.as_micros() as u64;
@@ -482,7 +466,7 @@ impl Ctx {
         }
         self.emit(json!({
             "kind": "response", "t_us": now_us(), "session": session, "replica": replica,
-            "sent_us": sent_us, "ok": ok,
+            "sent_us": sent_us, "ok": ok, "error": error,
             "ttft_us": ttft.map(us), "latency_us": us(latency),
             "prompt_tokens": tokens.len(), "output_tokens": out,
         }));
@@ -574,6 +558,62 @@ fn splitmix(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+/// Send one streamed completions request and read it to the end. Returns
+/// the outcome and, if any output arrived, the time from `sent` to its first
+/// chunk: with vLLM, the end of the prompt's prefill.
+pub(crate) async fn stream(
+    http: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+    sent: std::time::Instant,
+) -> (Result<(), reqwest::Error>, Option<Duration>) {
+    let mut ttft = None;
+    let res = async {
+        let mut resp = http
+            .post(url)
+            .timeout(timeout)
+            .json(body)
+            .send()
+            .await?
+            .error_for_status()?;
+        while let Some(chunk) = resp.chunk().await? {
+            if ttft.is_none() && !chunk.is_empty() {
+                ttft = Some(sent.elapsed());
+            }
+        }
+        Ok(())
+    }
+    .await;
+    (res, ttft)
+}
+
+/// Why a request failed, in words. reqwest reports a timeout that strikes
+/// while the body streams as "error decoding response body"; say what
+/// actually happened, and include the underlying causes.
+pub(crate) fn failure(e: &reqwest::Error, timeout: Duration) -> String {
+    let mut chain = Vec::new();
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        chain.push(s.to_string());
+        src = s.source();
+    }
+    let timed_out = e.is_timeout()
+        || chain
+            .iter()
+            .any(|c| c.contains("timed out") || c.contains("deadline"));
+    if timed_out {
+        format!(
+            "timed out after {:.0} s (--request-timeout)",
+            timeout.as_secs_f64()
+        )
+    } else if chain.is_empty() {
+        e.to_string()
+    } else {
+        format!("{e}: {}", chain.join(": "))
+    }
 }
 
 /// The replay's summary, as `kvscope replay` prints it.

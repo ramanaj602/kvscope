@@ -91,7 +91,12 @@ class Publisher(threading.Thread):
         self.q = queue.Queue()
         self.ctx = zmq.Context()
         self.pub = self.ctx.socket(zmq.PUB)
-        self.pub.bind(endpoint.replace("*", "0.0.0.0"))
+        # As vLLM does: bind only a wildcard address; connect to any other,
+        # expecting the subscriber to bind.
+        if "*" in endpoint or "::" in endpoint or not endpoint.startswith("tcp://"):
+            self.pub.bind(endpoint.replace("*", "0.0.0.0"))
+        else:
+            self.pub.connect(endpoint)
         self.router = None
         if replay_endpoint:
             self.router = self.ctx.socket(zmq.ROUTER)
@@ -185,6 +190,9 @@ def main():
     server = ThreadingHTTPServer((args.host, args.port), handler(cache, publisher, args.model))
     signal.signal(signal.SIGINT, lambda *_: threading.Thread(target=server.shutdown).start())
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+    print("INFO [gpu_worker.py] Available KV cache memory: 0.01 GiB", file=sys.stderr, flush=True)
+    tokens = int(os.environ.get("FAKE_VLLM_BLOCKS", "256")) * BLOCK
+    print(f"INFO [kv_cache_utils.py] GPU KV cache size: {tokens:,} tokens", file=sys.stderr, flush=True)
     print(f"fake vllm serving {args.model} on {args.host}:{args.port}", file=sys.stderr, flush=True)
     server.serve_forever()
 

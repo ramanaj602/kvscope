@@ -5,6 +5,7 @@
 # with KV events on, record its events, replay agent traces against it, then
 # merge and analyze at three user-wait cutoffs.
 #
+#   pod-run.sh calibrate                   # prefill speed and disk speed, ~15 min
 #   pod-run.sh smoke                       # ~15 min end-to-end check
 #   pod-run.sh run c12 --concurrency 12    # a real run, named c12
 #   pod-run.sh run c12-x50 --concurrency 12 --pause-scale 0.02
@@ -18,12 +19,16 @@
 #   WORK            set up by pod-setup.sh                   (/workspace)
 #   MODEL           model vLLM serves                        (Qwen/Qwen3-8B)
 #   MAX_MODEL_LEN   vLLM --max-model-len                     (131072)
+#   HF_OVERRIDES    vLLM --hf-overrides JSON; for Qwen3-8B past 40,960 tokens the
+#                   default is YaRN rope scaling (see below); set to "" for none
 #   GPU_MEM         vLLM --gpu-memory-utilization            (0.90)
 #   TRACE_FORMAT    cc-traces or tracebench                  (cc-traces)
 #   TRACES          cc-traces file, one trace per line, or a TraceBench window file
 #                   ($WORK/traces.jsonl, or $WORK/tracebench/data/window-001.json.gz)
 #   CUTOFFS         user-wait cutoffs to report, seconds     (30 60 120)
 #   VLLM_ARGS       more arguments for `vllm serve`
+#   DISK_TEST_DIR   where `calibrate` tests the disk          ($WORK)
+#                   On a network volume, point it at local disk (e.g. /root)
 #
 # Results go to $WORK/results/<name>/: the logs, merged traces, one report
 # per cutoff (text and JSON), and what was run on what.
@@ -43,6 +48,27 @@ esac
 read -r -a CUTOFFS <<<"${CUTOFFS:-30 60 120}"
 read -r -a EXTRA_VLLM <<<"${VLLM_ARGS:-}"
 
+# Qwen3-8B is trained for 40,960 positions. Past that, vLLM must stretch the
+# model's rotary positions with YaRN, Qwen's documented method (factor 4 over
+# 32,768 = 131,072), or long prompts run off its position table and the GPU
+# aborts. vLLM 0.35 replaces the whole rope block with the override, so
+# rope_theta (1,000,000 in the model's config) has to be repeated, and it
+# takes the context limit from max_position_embeddings, not from YaRN's
+# factor, so that is raised to match (YaRN sizes its own position table
+# from original_max_position_embeddings x factor).
+if [[ -z ${HF_OVERRIDES+set} ]]; then
+  HF_OVERRIDES=""
+  if [[ $MODEL == Qwen/Qwen3-8B && $MAX_MODEL_LEN -gt 40960 ]]; then
+    if ((MAX_MODEL_LEN > 131072)); then
+      echo "error: Qwen3-8B with YaRN factor 4 reaches 131072 tokens; lower MAX_MODEL_LEN" >&2
+      exit 2
+    fi
+    HF_OVERRIDES='{"max_position_embeddings":131072,"rope_scaling":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768,"rope_theta":1000000}}'
+  fi
+fi
+override_args=()
+[[ -n $HF_OVERRIDES ]] && override_args=(--hf-overrides "$HF_OVERRIDES")
+
 export RUSTUP_HOME="$WORK/.rustup" CARGO_HOME="$WORK/.cargo" HF_HOME="$WORK/.hf"
 KVSCOPE="$WORK/kvscope/target/release/kvscope"
 # shellcheck source=/dev/null
@@ -59,6 +85,11 @@ usage() {
 
 mode=${1:-}
 case $mode in
+  calibrate)
+    name="calibrate-$(date +%Y%m%d-%H%M%S)"
+    shift
+    replay_args=("$@")
+    ;;
   smoke)
     name="smoke-$(date +%Y%m%d-%H%M%S)"
     shift
@@ -112,21 +143,23 @@ fi
   echo "gpu_memory_utilization: $GPU_MEM"
   echo "traces: $TRACES ($TRACE_FORMAT)"
   echo "replay args: ${replay_args[*]}"
+  echo "hf overrides: ${HF_OVERRIDES:-none}"
   echo "vllm args: ${EXTRA_VLLM[*]:-}"
   nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null |
     sed 's/^/gpu: /' || true
 } >"$OUT/meta.txt"
 
 log "starting vLLM ($MODEL)"
-# The prompts are synthetic token ids, so output quality doesn't matter, only
-# the work: allow a context past the model's trained length.
-export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+# vLLM binds its event publisher only for a wildcard address (tcp://*:PORT);
+# for a specific host it connects out instead, expecting the subscriber to
+# bind, and the listener (which connects) would never meet it. The pod only
+# exposes SSH, so binding all interfaces stays inside the pod.
 vllm serve "$MODEL" \
   --host 127.0.0.1 --port "$HTTP_PORT" \
   --max-model-len "$MAX_MODEL_LEN" --gpu-memory-utilization "$GPU_MEM" \
   --kv-events-config "{\"enable_kv_cache_events\": true, \"publisher\": \"zmq\",
-    \"endpoint\": \"tcp://127.0.0.1:5557\", \"replay_endpoint\": \"tcp://127.0.0.1:5558\"}" \
-  "${EXTRA_VLLM[@]}" >"$OUT/vllm.log" 2>&1 &
+    \"endpoint\": \"tcp://*:5557\", \"replay_endpoint\": \"tcp://127.0.0.1:5558\"}" \
+  "${override_args[@]}" "${EXTRA_VLLM[@]}" >"$OUT/vllm.log" 2>&1 &
 pids+=($!)
 
 # Weights download on the first run, so allow a while.
@@ -137,6 +170,49 @@ for _ in $(seq 1 180); do
 done
 curl -sf "http://127.0.0.1:$HTTP_PORT/health" >/dev/null || { log "vLLM not up after 30 min"; exit 1; }
 log "vLLM is up"
+
+# The cache size decides how much gets evicted as much as the pauses do, so
+# every run records it.
+kv=$(grep -hoE "Available KV cache memory: [0-9.]+ GiB|GPU KV cache size: [0-9,]+ tokens" \
+  "$OUT/vllm.log" | sort -u | paste -sd ';' - || true)
+echo "kv cache: ${kv:-not reported by vLLM}" | tee -a "$OUT/meta.txt" | sed 's/^/  /'
+
+# Calibration: the GPU's prefill speed at several prompt lengths, measured
+# one prompt at a time on the idle server, and the disk's speed, for the
+# SSD-tier simulator. No replay, so no listener.
+if [[ $mode == calibrate ]]; then
+  log "measuring prefill speed (cold and warm, one prompt at a time)"
+  "$KVSCOPE" calibrate --endpoint "http://127.0.0.1:$HTTP_PORT" --model "$MODEL" \
+    --max-model-len "$MAX_MODEL_LEN" --out "$OUT/prefill.csv" "${replay_args[@]}" \
+    2>&1 | tee "$OUT/calibrate.txt"
+  kill -INT "${pids[0]}" 2>/dev/null || true
+
+  # Disk: write then read a file on the volume, bypassing the page cache
+  # where the filesystem allows it, so the read is the disk's, not memory's.
+  mb=${DISK_TEST_MB:-4096}
+  dir=${DISK_TEST_DIR:-$WORK}
+  f="$dir/.kvscope-disk-test"
+  fs=$(df -P "$dir" | awk 'NR==2 {print $1}')
+  log "measuring the disk under $dir (${mb} MiB, filesystem $fs)"
+  case $fs in
+    *:*) log "note: $dir is network storage ($fs), not a local disk; for SSD speed use DISK_TEST_DIR=/root" ;;
+  esac
+  {
+    w=$(dd if=/dev/zero of="$f" bs=1M count="$mb" oflag=direct conv=fsync 2>&1 ||
+      dd if=/dev/zero of="$f" bs=1M count="$mb" conv=fsync 2>&1)
+    echo "write: $(tail -n 1 <<<"$w")"
+    if r=$(dd if="$f" of=/dev/null bs=1M iflag=direct 2>&1); then
+      echo "read (direct): $(tail -n 1 <<<"$r")"
+    else
+      r=$(dd if="$f" of=/dev/null bs=1M 2>&1)
+      echo "read (may be cached; direct I/O unsupported here): $(tail -n 1 <<<"$r")"
+    fi
+    echo "filesystem: $fs ($dir)"
+  } | tee "$OUT/disk.txt"
+  rm -f "$f"
+  log "results in $OUT"
+  exit 0
+fi
 
 # Started after vLLM is up; the replay endpoint fills in anything published
 # before the listener connected.
@@ -150,12 +226,28 @@ sleep 2
 log "replaying: ${replay_args[*]}"
 "$KVSCOPE" replay --format "$TRACE_FORMAT" --traces "$TRACES" --endpoint "http://127.0.0.1:$HTTP_PORT" \
   --model "$MODEL" --max-model-len "$MAX_MODEL_LEN" --out "$OUT/harness.jsonl" \
-  "${replay_args[@]}" 2>&1 | tee "$OUT/replay.txt"
+  "${replay_args[@]}" >"$OUT/replay.txt" 2>&1 &
+replay=$!
+pids+=("$replay")
+tail -n +1 -f --pid "$replay" "$OUT/replay.txt" &
+
+# A replay without the listener measures nothing: stop at once if it goes.
+while kill -0 "$replay" 2>/dev/null; do
+  if ! kill -0 "$listener" 2>/dev/null; then
+    kill -INT "$replay" 2>/dev/null || true
+    log "PROBLEM: the listener stopped, so vLLM's KV events are not being recorded:"
+    tail -5 "$OUT/listen.log" | tee -a "$OUT/run.log"
+    exit 1
+  fi
+  sleep 2
+done
+wait "$replay" || { log "PROBLEM: the replay failed; see $OUT/replay.txt"; exit 1; }
+sleep 1
 
 # Let the last KV events arrive, then stop the listener so it writes its
 # summary, and stop vLLM.
 sleep 5
-kill -INT "$listener"
+kill -INT "$listener" 2>/dev/null || true
 wait "$listener" 2>/dev/null || true
 kill -INT "${pids[0]}" 2>/dev/null || true
 log "listener: $(tail -1 "$OUT/listen.log")"

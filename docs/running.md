@@ -143,6 +143,7 @@ replay, then merge and analyze at user-wait cutoffs of 30, 60 and 120
 seconds. Run it inside `tmux`, so a dropped SSH connection doesn't end it.
 
 ```sh
+scripts/pod-run.sh calibrate                                # prefill and disk speed, ~15 min
 scripts/pod-run.sh smoke                                    # ~15 min end-to-end check
 scripts/pod-run.sh run c12 --concurrency 12                 # real time
 scripts/pod-run.sh run c12-x50 --concurrency 12 --pause-scale 0.02
@@ -150,13 +151,26 @@ TRACE_FORMAT=tracebench TRACES=/workspace/tracebench/data/window-018.json.gz \
   scripts/pod-run.sh run tb18-c12 --concurrency 12
 ```
 
+`calibrate` runs nothing else on the GPU. It sends prompts of 8,192 to
+126,976 tokens one at a time, first cold (never seen, so the whole prefill
+runs) and then warm (a cache hit), and writes the times to first token and
+the prefill speed to `prefill.csv`. It then writes and reads back a 4 GiB
+file on the volume (`DISK_TEST_MB` to change it) and records the speeds in
+`disk.txt`. Together they tell the SSD-tier simulator whether loading a
+session's cache back from disk beats recomputing it on that GPU. Replay
+runs can't measure prefill speed cleanly, since their times include
+queueing behind other agents.
+
 Each run's folder, `results/<name>/`, holds the logs, the merged traces, a
 report per cutoff (text and JSON), and `meta.txt`: what was run on what.
 The model (`MODEL`, default Qwen/Qwen3-8B), context length
 (`MAX_MODEL_LEN`, default 131072) and other settings are environment
-variables, listed at the top of the script. The prompts are synthetic token
-ids, so the script lets vLLM run the model past its trained context length:
-output quality doesn't matter, only the work.
+variables, listed at the top of the script. Qwen3-8B is trained for
+40,960 positions, so past that the script turns on YaRN rope scaling, Qwen's
+documented way to stretch its context to 131,072 tokens; without it, long
+prompts run off the model's position table and vLLM crashes. Other models
+need their own `HF_OVERRIDES`, or a `MAX_MODEL_LEN` within their trained
+length.
 
 Without a GPU, `scripts/test-pod-scripts.sh` runs the same scripts against
 `scripts/fake-vllm.py`, which speaks vLLM's HTTP API and KV-event stream

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use kvscope::{analyze, listen, merge, replay, tracebench};
+use kvscope::{analyze, calibrate, listen, merge, replay, tracebench};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::PathBuf;
@@ -61,6 +61,40 @@ enum Cmd {
         /// seconds is a wait on the user, a shorter one a tool call.
         #[arg(long)]
         user_wait_after: Option<f64>,
+    },
+    /// Measure vLLM's prefill speed at several prompt lengths, for the
+    /// SSD-tier simulator.
+    ///
+    /// Sends each prompt cold (never seen) and then warm (a cache hit), one
+    /// at a time, to an otherwise idle server, and writes a CSV of the times
+    /// to first token. Run it with nothing else using the server.
+    Calibrate {
+        /// vLLM base URL, e.g. http://127.0.0.1:8000.
+        #[arg(long)]
+        endpoint: String,
+        /// Model name as vLLM serves it.
+        #[arg(long)]
+        model: String,
+        /// CSV to write.
+        #[arg(long)]
+        out: PathBuf,
+        /// Prompt lengths, in tokens, comma-separated.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "8192,16384,32768,65536,98304,126976"
+        )]
+        lengths: Vec<u32>,
+        /// Skip lengths that don't fit vLLM's --max-model-len.
+        #[arg(long)]
+        max_model_len: Option<u32>,
+        /// Measurements per length.
+        #[arg(long, default_value_t = 3)]
+        repeats: u32,
+        #[arg(long, value_parser = parse_range, default_value = "1000..30000")]
+        token_range: (u32, u32),
+        #[arg(long, default_value_t = 1800.0)]
+        request_timeout: f64,
     },
     /// Replay recorded agent sessions against vLLM and write a harness log.
     ///
@@ -123,10 +157,13 @@ enum Cmd {
         duration: Option<f64>,
         /// After --duration, wait at most this many seconds for requests in
         /// flight before abandoning them.
-        #[arg(long, default_value_t = 600.0)]
+        #[arg(long, default_value_t = 1800.0)]
         drain: f64,
-        /// Give up on a request after this many seconds.
-        #[arg(long, default_value_t = 600.0)]
+        /// Give up on a request after this many seconds, counting the whole
+        /// streamed response. Generous on purpose: with long prompts and many
+        /// agents on one GPU, requests can queue for many minutes, and a
+        /// slow request should count as slow, not as failed.
+        #[arg(long, default_value_t = 1800.0)]
         request_timeout: f64,
         /// Multiply every replayed gap by this. 1.0 (the default) replays
         /// real pauses. Smaller values compress time the way some
@@ -232,6 +269,45 @@ async fn main() -> Result<()> {
                 out.display()
             );
         }
+        Cmd::Calibrate {
+            endpoint,
+            model,
+            out,
+            lengths,
+            max_model_len,
+            repeats,
+            token_range,
+            request_timeout,
+        } => {
+            let lengths: Vec<u32> = lengths
+                .into_iter()
+                .filter(|&l| max_model_len.is_none_or(|m| l < m))
+                .collect();
+            let cfg = calibrate::CalibrateConfig {
+                endpoint,
+                model,
+                lengths,
+                repeats,
+                token_range,
+                request_timeout: secs(request_timeout),
+            };
+            let mut f = BufWriter::new(
+                File::create(&out).with_context(|| format!("creating {}", out.display()))?,
+            );
+            writeln!(f, "{}", calibrate::CSV_HEADER)?;
+            eprintln!("{}", calibrate::CSV_HEADER);
+            let points =
+                calibrate::calibrate(&cfg, |p| eprintln!("{}", calibrate::csv_row(p))).await?;
+            for p in &points {
+                writeln!(f, "{}", calibrate::csv_row(p))?;
+            }
+            f.flush()?;
+            eprintln!(
+                "kvscope: wrote {} measurements to {}",
+                points.len(),
+                out.display()
+            );
+        }
         Cmd::Replay {
             traces,
             format,
@@ -291,7 +367,7 @@ async fn main() -> Result<()> {
             );
             if stats.failed_requests > 0 {
                 eprintln!(
-                    "kvscope: warning: {} requests failed; their prompts are in the log but vLLM never computed them",
+                    "kvscope: warning: {} requests failed (see the response records). Their prompts are in the log, but vLLM may have computed only part of them before the replay gave up, so the run's recompute figures are approximate for those requests",
                     stats.failed_requests
                 );
             }
