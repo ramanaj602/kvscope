@@ -27,6 +27,8 @@
 #                   ($WORK/traces.jsonl, or $WORK/tracebench/data/window-001.json.gz)
 #   CUTOFFS         user-wait cutoffs to report, seconds     (30 60 120)
 #   VLLM_ARGS       more arguments for `vllm serve`
+#   DISK_TEST_DIR   where `calibrate` tests the disk          ($WORK)
+#                   On a network volume, point it at local disk (e.g. /root)
 #
 # Results go to $WORK/results/<name>/: the logs, merged traces, one report
 # per cutoff (text and JSON), and what was run on what.
@@ -188,8 +190,13 @@ if [[ $mode == calibrate ]]; then
   # Disk: write then read a file on the volume, bypassing the page cache
   # where the filesystem allows it, so the read is the disk's, not memory's.
   mb=${DISK_TEST_MB:-4096}
-  f="$WORK/.disk-test"
-  log "measuring the disk under $WORK (${mb} MiB)"
+  dir=${DISK_TEST_DIR:-$WORK}
+  f="$dir/.kvscope-disk-test"
+  fs=$(df -P "$dir" | awk 'NR==2 {print $1}')
+  log "measuring the disk under $dir (${mb} MiB, filesystem $fs)"
+  case $fs in
+    *:*) log "note: $dir is network storage ($fs), not a local disk; for SSD speed use DISK_TEST_DIR=/root" ;;
+  esac
   {
     w=$(dd if=/dev/zero of="$f" bs=1M count="$mb" oflag=direct conv=fsync 2>&1 ||
       dd if=/dev/zero of="$f" bs=1M count="$mb" conv=fsync 2>&1)
@@ -200,6 +207,7 @@ if [[ $mode == calibrate ]]; then
       r=$(dd if="$f" of=/dev/null bs=1M 2>&1)
       echo "read (may be cached; direct I/O unsupported here): $(tail -n 1 <<<"$r")"
     fi
+    echo "filesystem: $fs ($dir)"
   } | tee "$OUT/disk.txt"
   rm -f "$f"
   log "results in $OUT"
