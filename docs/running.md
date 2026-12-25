@@ -143,12 +143,23 @@ replay, then merge and analyze at user-wait cutoffs of 30, 60 and 120
 seconds. Run it inside `tmux`, so a dropped SSH connection doesn't end it.
 
 ```sh
+scripts/pod-run.sh calibrate                                # prefill and disk speed, ~15 min
 scripts/pod-run.sh smoke                                    # ~15 min end-to-end check
 scripts/pod-run.sh run c12 --concurrency 12                 # real time
 scripts/pod-run.sh run c12-x50 --concurrency 12 --pause-scale 0.02
 TRACE_FORMAT=tracebench TRACES=/workspace/tracebench/data/window-018.json.gz \
   scripts/pod-run.sh run tb18-c12 --concurrency 12
 ```
+
+`calibrate` runs nothing else on the GPU. It sends prompts of 8,192 to
+126,976 tokens one at a time, first cold (never seen, so the whole prefill
+runs) and then warm (a cache hit), and writes the times to first token and
+the prefill speed to `prefill.csv`. It then writes and reads back a 4 GiB
+file on the volume (`DISK_TEST_MB` to change it) and records the speeds in
+`disk.txt`. Together they tell the SSD-tier simulator whether loading a
+session's cache back from disk beats recomputing it on that GPU. Replay
+runs can't measure prefill speed cleanly, since their times include
+queueing behind other agents.
 
 Each run's folder, `results/<name>/`, holds the logs, the merged traces, a
 report per cutoff (text and JSON), and `meta.txt`: what was run on what.

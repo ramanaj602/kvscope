@@ -450,3 +450,40 @@ async fn a_timeout_while_the_response_streams_is_named_too() {
         "the first chunk did arrive"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calibration_sends_each_prompt_cold_then_warm() {
+    use kvscope::calibrate::{calibrate, CalibrateConfig};
+    let (url, bodies) = fake_vllm().await;
+    let cfg = CalibrateConfig {
+        endpoint: url,
+        model: "m".into(),
+        lengths: vec![128, 200],
+        repeats: 2,
+        token_range: (1000, 30000),
+        request_timeout: Duration::from_secs(10),
+    };
+    let mut seen = 0;
+    let points = calibrate(&cfg, |_| seen += 1).await.unwrap();
+    assert_eq!((points.len(), seen), (4, 4));
+    // 200 rounds down to whole blocks.
+    let lens: Vec<u32> = points.iter().map(|p| p.prompt_tokens).collect();
+    assert_eq!(lens, [128, 128, 192, 192]);
+
+    let prompts: Vec<Value> = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| b["prompt"].clone())
+        .collect();
+    assert_eq!(prompts.len(), 8);
+    for pair in prompts.chunks(2) {
+        assert_eq!(pair[0], pair[1], "the warm request repeats the cold one");
+    }
+    let colds: Vec<&Value> = prompts.iter().step_by(2).collect();
+    for (i, a) in colds.iter().enumerate() {
+        for b in &colds[i + 1..] {
+            assert_ne!(a[0], b[0], "every cold prompt is new from its first token");
+        }
+    }
+}

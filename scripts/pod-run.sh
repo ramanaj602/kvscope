@@ -5,6 +5,7 @@
 # with KV events on, record its events, replay agent traces against it, then
 # merge and analyze at three user-wait cutoffs.
 #
+#   pod-run.sh calibrate                   # prefill speed and disk speed, ~15 min
 #   pod-run.sh smoke                       # ~15 min end-to-end check
 #   pod-run.sh run c12 --concurrency 12    # a real run, named c12
 #   pod-run.sh run c12-x50 --concurrency 12 --pause-scale 0.02
@@ -82,6 +83,11 @@ usage() {
 
 mode=${1:-}
 case $mode in
+  calibrate)
+    name="calibrate-$(date +%Y%m%d-%H%M%S)"
+    shift
+    replay_args=("$@")
+    ;;
   smoke)
     name="smoke-$(date +%Y%m%d-%H%M%S)"
     shift
@@ -168,6 +174,37 @@ log "vLLM is up"
 kv=$(grep -hoE "Available KV cache memory: [0-9.]+ GiB|GPU KV cache size: [0-9,]+ tokens" \
   "$OUT/vllm.log" | sort -u | paste -sd ';' - || true)
 echo "kv cache: ${kv:-not reported by vLLM}" | tee -a "$OUT/meta.txt" | sed 's/^/  /'
+
+# Calibration: the GPU's prefill speed at several prompt lengths, measured
+# one prompt at a time on the idle server, and the disk's speed, for the
+# SSD-tier simulator. No replay, so no listener.
+if [[ $mode == calibrate ]]; then
+  log "measuring prefill speed (cold and warm, one prompt at a time)"
+  "$KVSCOPE" calibrate --endpoint "http://127.0.0.1:$HTTP_PORT" --model "$MODEL" \
+    --max-model-len "$MAX_MODEL_LEN" --out "$OUT/prefill.csv" "${replay_args[@]}" \
+    2>&1 | tee "$OUT/calibrate.txt"
+  kill -INT "${pids[0]}" 2>/dev/null || true
+
+  # Disk: write then read a file on the volume, bypassing the page cache
+  # where the filesystem allows it, so the read is the disk's, not memory's.
+  mb=${DISK_TEST_MB:-4096}
+  f="$WORK/.disk-test"
+  log "measuring the disk under $WORK (${mb} MiB)"
+  {
+    w=$(dd if=/dev/zero of="$f" bs=1M count="$mb" oflag=direct conv=fsync 2>&1 ||
+      dd if=/dev/zero of="$f" bs=1M count="$mb" conv=fsync 2>&1)
+    echo "write: $(tail -n 1 <<<"$w")"
+    if r=$(dd if="$f" of=/dev/null bs=1M iflag=direct 2>&1); then
+      echo "read (direct): $(tail -n 1 <<<"$r")"
+    else
+      r=$(dd if="$f" of=/dev/null bs=1M 2>&1)
+      echo "read (may be cached; direct I/O unsupported here): $(tail -n 1 <<<"$r")"
+    fi
+  } | tee "$OUT/disk.txt"
+  rm -f "$f"
+  log "results in $OUT"
+  exit 0
+fi
 
 # Started after vLLM is up; the replay endpoint fills in anything published
 # before the listener connected.

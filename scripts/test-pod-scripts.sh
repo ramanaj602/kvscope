@@ -93,4 +93,12 @@ TRACE_FORMAT=tracebench TRACES="$work/window-001.json.gz" FAKE_VLLM_BLOCKS=150 \
 grep -q "pauses  *3 tool, 0 user wait" "$work/tb.out" || { cat "$work/tb.out"; exit 1; }
 grep -q "prompt tokens  *7523 " "$work/tb.out" || { cat "$work/tb.out"; exit 1; }
 
+# Calibration: prefill CSV and a disk test.
+DISK_TEST_MB=16 "$repo/scripts/pod-run.sh" calibrate --lengths 1024,2048 --repeats 2 \
+  >"$work/cal.out" 2>&1 || { cat "$work/cal.out"; exit 1; }
+cal=$(ls -d "$work"/results/calibrate-*)
+[[ $(wc -l <"$cal/prefill.csv") -eq 5 ]] || { cat "$cal/prefill.csv"; exit 1; }
+grep -q "^write: .*copied" "$cal/disk.txt" || { cat "$cal/disk.txt"; exit 1; }
+grep -q "^read" "$cal/disk.txt" || { cat "$cal/disk.txt"; exit 1; }
+
 echo "pod scripts OK"

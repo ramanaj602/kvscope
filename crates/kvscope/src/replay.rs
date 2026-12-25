@@ -444,24 +444,7 @@ impl Ctx {
         self.n.in_flight.fetch_add(1, Ordering::Relaxed);
         let sent = std::time::Instant::now();
         let sent_us = now_us();
-        let mut ttft = None;
-        let res = async {
-            let mut resp = self
-                .http
-                .post(&url)
-                .timeout(self.cfg.request_timeout)
-                .json(&body)
-                .send()
-                .await?
-                .error_for_status()?;
-            while let Some(chunk) = resp.chunk().await? {
-                if ttft.is_none() && !chunk.is_empty() {
-                    ttft = Some(sent.elapsed());
-                }
-            }
-            Ok::<_, reqwest::Error>(())
-        }
-        .await;
+        let (res, ttft) = stream(&self.http, &url, &body, self.cfg.request_timeout, sent).await;
         let latency = sent.elapsed();
         self.n.in_flight.fetch_sub(1, Ordering::Relaxed);
         let (ok, error) = match res {
@@ -577,10 +560,40 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Send one streamed completions request and read it to the end. Returns
+/// the outcome and, if any output arrived, the time from `sent` to its first
+/// chunk: with vLLM, the end of the prompt's prefill.
+pub(crate) async fn stream(
+    http: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+    sent: std::time::Instant,
+) -> (Result<(), reqwest::Error>, Option<Duration>) {
+    let mut ttft = None;
+    let res = async {
+        let mut resp = http
+            .post(url)
+            .timeout(timeout)
+            .json(body)
+            .send()
+            .await?
+            .error_for_status()?;
+        while let Some(chunk) = resp.chunk().await? {
+            if ttft.is_none() && !chunk.is_empty() {
+                ttft = Some(sent.elapsed());
+            }
+        }
+        Ok(())
+    }
+    .await;
+    (res, ttft)
+}
+
 /// Why a request failed, in words. reqwest reports a timeout that strikes
 /// while the body streams as "error decoding response body"; say what
 /// actually happened, and include the underlying causes.
-fn failure(e: &reqwest::Error, timeout: Duration) -> String {
+pub(crate) fn failure(e: &reqwest::Error, timeout: Duration) -> String {
     let mut chain = Vec::new();
     let mut src = std::error::Error::source(e);
     while let Some(s) = src {
