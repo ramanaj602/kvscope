@@ -1,8 +1,6 @@
 # Results
 
-> **Partial.** Runs from December 24–26, 2026. Two runs are still to come:
-> TraceBench at 20 agents and cc-traces at 12 agents, both on the H100.
-> Their rows are marked *pending* below.
+Runs from December 24–26, 2026: five on an L40S and seven on an H100 NVL.
 
 All runs replay real coding-agent sessions against vLLM 0.35.0 serving
 Qwen3-8B (bf16, prefix caching on, YaRN to a 131,072-token context), and
@@ -17,10 +15,15 @@ and the reports) are kept and can be re-analyzed.
   With 4 TraceBench agents on an H100 their contexts fit in the cache, and
   tool pauses caused no recompute at all. With 12 agents the cache filled,
   and tool pauses caused **77% of all recompute: 18% of every prompt token
-  was work the GPU had already done once.** The same 4 agents on an L40S,
-  with a third of the memory, lost 12% of prompt tokens to tool pauses.
+  was work the GPU had already done once.** At 20 agents it was **31%**.
+  The same 4 agents on an L40S, with a third of the memory, lost 12% of
+  prompt tokens to tool pauses.
+- **Past a point, more agents means less work done.** From 12 to 20
+  agents the H100 served 19% fewer prompt tokens in the same two hours,
+  and the median time to first token went from 1.3 s to 64 s: recompute
+  used up the capacity the extra agents were meant to use.
 - **Under pressure, paused sessions absorb nearly all evictions.** At 12
-  agents, plain `capacity` evictions were 0.3% of recompute. vLLM evicts the
+  and 20 agents, plain `capacity` evictions were under 1% of recompute. vLLM evicts the
   least recently used blocks, and those belong to sessions waiting on a tool.
 - **Compressed time hides the problem.** Replaying the same sessions with
   pauses divided by 50, as TraceBench's own benchmark does, cut the
@@ -28,14 +31,16 @@ and the reports) are kept and can be re-analyzed.
   12.0% to 0.9% on the L40S): about 95% of it disappears. It also made
   latency look far worse than real use (median time to first token 41 s
   against 1.3 s), because every agent sends at once.
-- **Real Claude Code sessions lose cache to pauses even at 4 agents.** On
-  cc-traces, pauses caused 46% of recompute on the H100 (6.1% of prompt
-  tokens), most of it from users waiting rather than tools. Their contexts
-  are much longer than TraceBench's, and users step away for minutes.
-- **The go/no-go gate is passed on TraceBench** (`tool_pause` 66–77% of
-  computed tokens under pressure, against a 15% threshold). On cc-traces it
-  is 9–14% at 4 agents on the H100, depending on the user-wait cutoff, with
-  `user_wait` a further 32–37%; the 12-agent run is pending.
+- **Real Claude Code sessions show the same loss.** On cc-traces at 12
+  sessions, pauses caused 67% of recompute on the H100 and **17.7% of
+  prompt tokens**, against 18.3% for TraceBench at the same density. Tool
+  pauses and user waits split it roughly evenly. Even at 4 sessions,
+  pauses cost 6.1% of prompt tokens: these contexts are much longer than
+  TraceBench's, and users step away for minutes.
+- **The go/no-go gate is passed on both workloads.** `tool_pause` is
+  77–82% of computed tokens on TraceBench under pressure, and 20–36% on
+  cc-traces at 12 sessions (depending on the user-wait cutoff), against a
+  15% threshold.
 
 ## The hardware
 
@@ -80,7 +85,7 @@ p99 235 s.
 | `h100-tb01-c4` | H100 | 4 | real | 858 | 95.4% | 0.0% | 0.0% | 0.2 s / 1.3 s |
 | `h100-tb01-c12` | H100 | 12 | real | 1,040 | 76.2% | 76.6% | 18.3% | 1.3 s / 91 s |
 | `h100-tb01-c12-x50` | H100 | 12 | ÷50 | 1,220 | 94.3% | 17.9% | 1.0% | 41 s / 135 s |
-| `h100-tb01-c20` | H100 | 20 | real | *pending* | | | | |
+| `h100-tb01-c20` | H100 | 20 | real | 932 | 62.2% | 81.5% | 30.8% | 64 s / 173 s |
 
 The rest of the computed tokens are almost all `cold`: first-time prefill
 that no cache could have avoided. `capacity` is 0–4% in every run, and
@@ -101,7 +106,7 @@ and 14.5% of them are 60 s or longer.
 | `cc-c2` | L40S | 2 | 116 | 82.5% | 12.2% | 52.9% | 11.4% | 1.3 s / 199 s |
 | `cc-c4` | L40S | 4 | 154 | 68.7% | 23.0% | 49.5% | 22.7% | 148 s / 451 s |
 | `h100-cc-c4` | H100 | 4 | 387 | 86.8% | 11.4% | 34.6% | 6.1% | 0.3 s / 11 s |
-| `h100-cc-c12` | H100 | 12 | *pending* | | | | | |
+| `h100-cc-c12` | H100 | 12 | 631 | 73.8% | 27.8% | 39.6% | 17.7% | 115 s / 319 s |
 
 `tool_pause` and `user_wait` are shares of computed tokens, at the default
 60 s user-wait cutoff. cc-traces doesn't say which gaps were tool calls, so
@@ -111,23 +116,24 @@ the split between the two depends on the cutoff; their sum doesn't:
 |---|---|---|---|
 | `cc-c4`, tool / user | 10.1% / 62.4% | 23.0% / 49.5% | 27.1% / 45.4% |
 | `h100-cc-c4`, tool / user | 9.1% / 36.9% | 11.4% / 34.6% | 13.8% / 32.2% |
+| `h100-cc-c12`, tool / user | 20.2% / 47.1% | 27.8% / 39.6% | 36.4% / 31.0% |
 
 On TraceBench's labelled tool calls, a 60 s cutoff mislabels 4.7% of tool
 calls as user waits (8.4% at 30 s, 2.4% at 120 s).
 
 Caveats for these runs:
 
-- **Few sessions.** A two- or three-hour replay covers only 4–6 Claude Code
-  sessions, because each runs for a long time. The numbers describe those
+- **Few sessions.** A two- or three-hour replay covers only 4–15 Claude
+  Code sessions, because each runs for a long time. The numbers describe those
   sessions, not Claude Code in general.
 - **Truncated contexts.** Real sessions grow past the 131,072-token limit,
-  so 11–17% of prompt tokens were cut (`--max-model-len`). Longer contexts
+  so 5–17% of prompt tokens were cut (`--max-model-len`). Longer contexts
   fill the cache faster, so the real loss is likely higher, not lower.
 - **`cc-c4` on the L40S had 8 failed requests,** all at a 600 s client
   timeout that was raised to 1,800 s afterwards. Its queueing was severe
   (median time to first token 148 s), so its figures are approximate. The
   H100 run had no failures.
-- `h100-cc-c4` ran for 2 hours; the L40S runs for 3.
+- `h100-cc-c4` ran for 2 hours; the others for 3.
 
 ## Real time against compressed time
 
@@ -162,10 +168,12 @@ on both workloads, that line of work stops, and these results are published
 as they are. `user_wait` is reported alongside, since it points to a
 different fix.
 
-**Status: passed on TraceBench.** `tool_pause` is 66% (L40S, 4 agents) and
-77% (H100, 12 agents) of computed tokens whenever the cache is under
-pressure, and 0% when it isn't. On cc-traces it is 10–27% on the L40S and
-9–14% at 4 agents on the H100, with `user_wait` larger than either.
+**Status: passed on both workloads.** On TraceBench, `tool_pause` is 66%
+(L40S, 4 agents), 77% (H100, 12 agents) and 82% (H100, 20 agents) of
+computed tokens whenever the cache is under pressure, and 0% when it isn't.
+On cc-traces at 12 sessions on the H100 it is 20–36% depending on the
+user-wait cutoff, with `user_wait` a further 31–47%; at 4 sessions it was
+9–14%, below the threshold.
 
 The result is conditional: at low density there is nothing to recover. The
 question for a deployment is how many agents' contexts share one GPU's
