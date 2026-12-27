@@ -19,6 +19,19 @@ labels every recomputed prefill token with one cause:
 | `user_wait` | Evicted while its session was waiting on its user (added after research on public agent traces). |
 | `capacity` | Evicted under general memory pressure. |
 
+The point is to show how much juice is left to squeeze. Others have
+noticed the problem, and several systems already fix parts of it, by
+keeping a paused session's cache for a while, evicting by workflow,
+prefetching, or routing by where blocks live. kvscope measures, on a given
+deployment's own traffic, how much prefill is still being recomputed and
+which kind of fix would recover it. [Related work](docs/related-work.md)
+covers Continuum, KVFlow, TripleKV, NVIDIA Dynamo, llm-d and others.
+
+On an H100 with Qwen3-8B, tool pauses caused 0% of prompt work to be
+recomputed with 4 agents, 18% with 12 and 31% with 20, and replaying the
+same sessions with pauses shrunk 50-fold hid about 95% of that loss. The
+runs are in [Results](docs/results.md).
+
 ## How a run works
 
 ```sh
