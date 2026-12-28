@@ -30,7 +30,9 @@ covers Continuum, KVFlow, TripleKV, NVIDIA Dynamo, llm-d and others.
 On an H100 with Qwen3-8B, tool pauses caused 0% of prompt work to be
 recomputed with 4 agents, 18% with 12 and 31% with 20, and replaying the
 same sessions with pauses shrunk 50-fold hid about 95% of that loss. The
-runs are in [Results](docs/results.md).
+runs are in [Results](docs/results.md). Replayed against a simulated tier,
+those runs suggest 64 GB of CPU memory per GPU would have saved 81–85% of
+the GPU's prefill time on TraceBench, and 72–75% on Claude Code sessions.
 
 ## How a run works
 
@@ -41,6 +43,7 @@ kvscope replay --traces cc-traces.jsonl --endpoint http://127.0.0.1:8000 \
   --model <model> --concurrency 12 --out harness.jsonl
 kvscope merge --out run.jsonl engine-0.jsonl harness.jsonl
 kvscope analyze run.jsonl
+kvscope simulate run.jsonl --prefill prefill.csv
 ```
 
 1. `listen-vllm` records each replica's KV-cache events. vLLM needs no code
@@ -57,6 +60,9 @@ kvscope analyze run.jsonl
    vLLM stored.
 4. `analyze` reports hit tokens and computed tokens by cause, in total and
    per session.
+5. `simulate` estimates what a CPU-memory or SSD tier under the GPU cache
+   would have recovered on the same run, and what it would cost in latency
+   and SSD writes ([Tier simulation](docs/simulation.md)).
 
 The full walk-through is in [Running kvscope](docs/running.md). On a
 rented GPU, `scripts/pod-setup.sh` and `scripts/pod-run.sh` do all of it.
