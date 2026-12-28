@@ -171,7 +171,8 @@ pub fn main_gap_kind(gap_secs: f64, user_wait_after_secs: f64) -> PauseKind {
 /// How requests are spread over replicas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Routing {
-    /// Every request of a session goes to the same replica.
+    /// Every request of a session goes to the same replica, with sessions
+    /// assigned round-robin in the order they start.
     Sticky,
     /// Each request goes to a replica picked at random.
     Random,
@@ -373,7 +374,7 @@ impl Ctx {
     fn replica_for(&self, session: SessionId) -> ReplicaId {
         let n = self.cfg.endpoints.len() as u64;
         let pick = match self.cfg.routing {
-            Routing::Sticky => session.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32,
+            Routing::Sticky => sticky_pick(session),
             Routing::Random => {
                 let mut s = self.n.rng.fetch_add(1, Ordering::Relaxed);
                 splitmix(&mut s)
@@ -644,6 +645,16 @@ pub fn render(s: &ReplayStats) -> String {
 /// Session ids per trace: room for this many subagents.
 pub const SESSION_STRIDE: u64 = 1 << 20;
 
+/// The sticky routing number of a session: its trace's position in the
+/// replay plus its subagent number, so consecutive sessions (the ones that
+/// run at the same time) go to different replicas, and a trace's subagents
+/// spread out from their parent's replica. A hash of the session id would
+/// not do: ids are multiples of [`SESSION_STRIDE`], and a multiplicative
+/// hash of those pins runs of sessions to the same replica.
+fn sticky_pick(session: SessionId) -> u64 {
+    session / SESSION_STRIDE + session % SESSION_STRIDE
+}
+
 /// Replay traces from `traces` (one per line) and write the harness log to
 /// `log`, one JSON record per line, in the order events happened.
 pub async fn replay<R, W>(cfg: ReplayConfig, traces: R, mut log: W) -> Result<ReplayStats>
@@ -817,5 +828,36 @@ mod tests {
     fn main_gaps_split_at_the_cutoff() {
         assert_eq!(main_gap_kind(59.9, 60.0), PauseKind::Tool);
         assert_eq!(main_gap_kind(60.0, 60.0), PauseKind::User);
+    }
+}
+
+#[cfg(test)]
+mod sticky_tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_sessions_alternate_over_two_replicas() {
+        let picks: Vec<u64> = (1..=8)
+            .map(|n| sticky_pick(n * SESSION_STRIDE) % 2)
+            .collect();
+        assert_eq!(picks, [1, 0, 1, 0, 1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn any_four_consecutive_sessions_cover_four_replicas() {
+        for start in 1..50u64 {
+            let mut seen: Vec<u64> = (start..start + 4)
+                .map(|n| sticky_pick(n * SESSION_STRIDE) % 4)
+                .collect();
+            seen.sort_unstable();
+            assert_eq!(seen, [0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn subagents_spread_from_their_parent() {
+        let base = 3 * SESSION_STRIDE;
+        let picks: Vec<u64> = (0..3).map(|k| sticky_pick(base + k) % 2).collect();
+        assert_eq!(picks, [1, 0, 1]);
     }
 }

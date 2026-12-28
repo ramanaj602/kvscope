@@ -183,8 +183,13 @@ p99 of both. `merge` skips these records; they are there to join with the
 cause of each request's recompute.
 
 `--routing sticky` (the default) sends every request of a session to one
-replica; `--routing random` spreads requests across replicas, to measure
-`wrong_replica`.
+replica, assigning sessions to replicas round-robin in the order they
+start, so the sessions running at the same time are spread evenly;
+`--routing random` sends each request to a random replica, like a load
+balancer that ignores the cache, to measure `wrong_replica`. (Before
+December 28, 2026, sticky routing hashed the session id, which put runs of
+four consecutive sessions on the same replica; Kevin Zimmerman found it on
+a two-replica run.)
 
 ## What the replay can't reproduce
 
