@@ -61,6 +61,11 @@ enum Cmd {
         /// seconds is a wait on the user, a shorter one a tool call.
         #[arg(long)]
         user_wait_after: Option<f64>,
+        /// Place each request where vLLM looked up the cache for it (at
+        /// admission, the default) or where the harness sent it. They differ
+        /// when requests wait in vLLM's queue.
+        #[arg(long, value_enum, default_value_t = merge::At::Admission)]
+        at: merge::At,
     },
     /// Measure vLLM's prefill speed at several prompt lengths, for the
     /// SSD-tier simulator.
@@ -288,6 +293,7 @@ async fn main() -> Result<()> {
             out,
             block_size,
             user_wait_after,
+            at,
         } => {
             let readers = inputs
                 .iter()
@@ -299,7 +305,7 @@ async fn main() -> Result<()> {
                 })
                 .collect::<Result<_>>()?;
             let cut = user_wait_after.map(|s| (s.max(0.0) * 1e6).round() as u64);
-            let (events, stats) = merge::merge_with(readers, block_size, cut)?;
+            let (events, stats) = merge::merge_at(readers, block_size, cut, at)?;
             let mut w = BufWriter::new(
                 File::create(&out).with_context(|| format!("creating {}", out.display()))?,
             );

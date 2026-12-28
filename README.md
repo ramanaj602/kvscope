@@ -17,7 +17,7 @@ labels every recomputed prefill token with one cause:
 | `wrong_replica` | Cached, but on a different replica than the one serving the request. |
 | `tool_pause` | Evicted while its session was waiting on a tool call. |
 | `user_wait` | Evicted while its session was waiting on its user (added after research on public agent traces). |
-| `capacity` | Evicted under general memory pressure. |
+| `capacity` | Evicted under memory pressure while the session wasn't paused, including while its request waited in vLLM's queue. |
 
 The point is to show how much juice is left to squeeze. Others have
 noticed the problem, and several systems already fix parts of it, by
@@ -27,12 +27,15 @@ deployment's own traffic, how much prefill is still being recomputed and
 which kind of fix would recover it. [Related work](docs/related-work.md)
 covers Continuum, KVFlow, TripleKV, NVIDIA Dynamo, llm-d and others.
 
-On an H100 with Qwen3-8B, tool pauses caused 0% of prompt work to be
-recomputed with 4 agents, 18% with 12 and 31% with 20, and replaying the
-same sessions with pauses shrunk 50-fold hid about 95% of that loss. The
-runs are in [Results](docs/results.md). Replayed against a simulated tier,
-those runs suggest 64 GB of CPU memory per GPU would have saved 81–85% of
-the GPU's prefill time on TraceBench, and 72–75% on Claude Code sessions.
+On an H100 with Qwen3-8B, kvscope's hit rates match vLLM's own counters
+(within 0.6% on the run where both were recorded). Packing agents onto the
+GPU threw away most of the work: with 4 agents 5% of prompt tokens were
+recomputed, with 12 agents 50%, and with 20 agents 92%. The largest loss was
+blocks evicted while requests waited in vLLM's queue; tool pauses cost 18%
+of prompt work at 12 agents and 31% at 20, and replaying the same sessions
+with pauses shrunk 50-fold hid about 95% of that. A real run with vLLM's
+64 GB CPU offload served 16% more tokens in the same time. The runs are in
+[Results](docs/results.md).
 
 ## How a run works
 

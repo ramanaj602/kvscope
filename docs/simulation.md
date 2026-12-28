@@ -43,9 +43,15 @@ The run's engine events stay exactly as they happened. On top of them:
    recently used block. `pause-aware` drops blocks last used by sessions
    that are running first, and keeps blocks of sessions that are paused
    right now (in a tool call or waiting on their user) until nothing else
-   is left; within each group, least recently used first.
+   is left; within each group, least recently used first. On the H100
+   runs it did worse than LRU when the tier was small, because the
+   "running" sessions include those whose requests are queued in vLLM,
+   which lose the most ([results](results.md#tier-simulation)).
 
-Each tier and policy is simulated in the same pass over the trace.
+Each tier and policy is simulated in the same pass over the trace. The
+trace places each request at its admission (see `kvscope merge --at`), so
+blocks lost while a request waited in vLLM's queue count as evicted, and a
+tier can hold them too.
 
 ## What it reports
 
@@ -61,10 +67,21 @@ Each tier and policy is simulated in the same pass over the trace.
 
 With room to spare the two give the same savings: everything that comes
 back is in the tier either way. With a small tier they don't. On
-`h100-tb01-c12`, a 16 GB CPU tier with LRU eviction saves 77% of prefill
-time when written on eviction, and 40% when written through, because the
-write-through tier spends its space on blocks the GPU still holds. At
-64 GB both save 81%.
+`h100-tb01-c12`, a 64 GB CPU tier with LRU eviction saves 78% of prefill
+time when written on eviction, and 26% when written through, because the
+write-through tier spends its space on blocks the GPU still holds. From
+128 GB up both save 90–92%.
+
+## Checked against a real tier
+
+`h100-tb01-c12-cpu64` ran with vLLM's own 64 GB CPU offload, which writes
+through. Simulating that run with the same tier (`--write-through`)
+predicts 9.1M tokens read back from CPU; vLLM's counters say 14.5M, so the
+estimate is about 37% low. That point is on the steep part of the curve,
+where the tier holds about as many tokens as the GPU (1.0M predicted at
+32 GB, 22.8M at 96 GB, about 30M from 128 GB up), and small differences in
+what vLLM chooses to store move the result a lot. Treat estimates near
+that cliff as rough, and those for tiers well above it as firmer.
 
 ## What it leaves out
 

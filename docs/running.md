@@ -100,7 +100,12 @@ A run is recorded as separate logs, then merged into one trace:
 
    Merge orders records by time and turns each prompt into a `request` by
    matching its tokens, block by block, against the blocks vLLM reported
-   storing. `--user-wait-after SECS` re-splits the replay's main-agent
+   storing. Each request is placed where vLLM admitted it, which is when
+   vLLM looks up the cache: just before vLLM first stored one of its blocks
+   after it was sent, and no later than its first token. Under load that can
+   be long after the harness sent it, and blocks evicted meanwhile are
+   computed, not hits. `--at send` places requests where they were sent
+   instead; the difference between the two is what the queue cost. `--user-wait-after SECS` re-splits the replay's main-agent
    pauses at another cutoff ([why](harness.md#pauses)).
 
 The engine logs and the harness log are time-aligned by their timestamps,

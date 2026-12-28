@@ -102,6 +102,14 @@ enum Input {
         t_us: u64,
         #[serde(default = "yes")]
         ok: bool,
+        /// The request's session and send time, which match its prompt.
+        #[serde(default)]
+        session: Option<SessionId>,
+        #[serde(default)]
+        sent_us: Option<u64>,
+        /// Time to first token: the request was admitted before then.
+        #[serde(default)]
+        ttft_us: Option<u64>,
     },
     /// The settings a replay ran with.
     ReplayMeta {
@@ -234,12 +242,113 @@ fn fresh_id(parent: Option<BlockHash>, tokens: &[u32]) -> BlockHash {
     h
 }
 
-/// Merge named inputs into one time-ordered trace.
+/// When a request is placed in the trace, which decides what counts as
+/// cached for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum At {
+    /// When vLLM admitted it: just before vLLM first stored one of its
+    /// blocks after it was sent, and no later than its first token. This is
+    /// when vLLM looks up the cache, so blocks evicted while the request
+    /// waited in vLLM's queue count as computed (as `capacity`, since the
+    /// session wasn't paused).
+    #[default]
+    Admission,
+    /// When the harness sent it. Blocks evicted while it then waited in
+    /// vLLM's queue count as hits, which overstates hits when requests
+    /// queue. Kept to measure that difference.
+    Send,
+}
+
+/// Merge named inputs into one time-ordered trace, with requests placed at
+/// admission.
 pub fn merge(
     inputs: Vec<(String, Box<dyn BufRead>)>,
     default_block_size: u32,
 ) -> Result<(Vec<Event>, MergeStats)> {
     merge_with(inputs, default_block_size, None)
+}
+
+/// When vLLM admitted each prompt, by its index in `all`: just before vLLM
+/// first stored one of the prompt's blocks after the prompt was sent (that
+/// store is its prefill), and no later than its first token. Also returns
+/// the block size each replica's stores use.
+fn admission_times(
+    all: &[(u64, usize, usize, Input)],
+    default_block_size: u32,
+) -> (HashMap<usize, u64>, HashMap<ReplicaId, u32>) {
+    let mut full = BlockChain::default();
+    let mut stores: HashMap<(ReplicaId, BlockHash), Vec<u64>> = HashMap::new();
+    let mut ttft: HashMap<(SessionId, u64), u64> = HashMap::new();
+    for (t, _, _, rec) in all {
+        match rec {
+            Input::BlockStored {
+                replica,
+                blocks,
+                parent,
+                token_ids,
+                block_size,
+                ..
+            } => {
+                if let Some(bs) = block_size {
+                    full.learn(*replica, blocks, *parent, token_ids, *bs);
+                }
+                for &b in blocks {
+                    stores.entry((*replica, b)).or_default().push(*t);
+                }
+            }
+            Input::Response {
+                session: Some(s),
+                sent_us: Some(sent),
+                ttft_us: Some(d),
+                ..
+            } => {
+                ttft.insert((*s, *sent), *d);
+            }
+            _ => {}
+        }
+    }
+    // `all` is sorted by time, so each store list is too.
+    let mut admit = HashMap::new();
+    for (i, (t, _, _, rec)) in all.iter().enumerate() {
+        let Input::Prompt {
+            session,
+            replica,
+            token_ids,
+            synth,
+            block_size,
+            ..
+        } = rec
+        else {
+            continue;
+        };
+        let tokens = match synth {
+            Some(r) => r.tokens(),
+            None => token_ids.clone(),
+        };
+        let bs = block_size
+            .or_else(|| full.block_size.get(replica).copied())
+            .unwrap_or(default_block_size);
+        if bs == 0 {
+            continue;
+        }
+        let (blocks, _, _) = full.resolve(&tokens, bs);
+        let first_store = blocks
+            .iter()
+            .filter_map(|b| {
+                let v = stores.get(&(*replica, *b))?;
+                v.get(v.partition_point(|&x| x <= *t)).copied()
+            })
+            .min();
+        let first_token = ttft.get(&(*session, *t)).map(|d| t + d);
+        let at = match (first_store, first_token) {
+            (Some(f), Some(ft)) => (f - 1).min(ft),
+            (Some(f), None) => f - 1,
+            (None, Some(ft)) => ft,
+            (None, None) => *t,
+        };
+        admit.insert(i, at.max(*t));
+    }
+    (admit, full.block_size)
 }
 
 /// [`merge`], and if `user_wait_after_us` is set, label every main-agent
@@ -251,6 +360,21 @@ pub fn merge_with(
     default_block_size: u32,
     user_wait_after_us: Option<u64>,
 ) -> Result<(Vec<Event>, MergeStats)> {
+    merge_at(
+        inputs,
+        default_block_size,
+        user_wait_after_us,
+        At::Admission,
+    )
+}
+
+/// [`merge_with`], placing requests as `at` says.
+pub fn merge_at(
+    inputs: Vec<(String, Box<dyn BufRead>)>,
+    default_block_size: u32,
+    user_wait_after_us: Option<u64>,
+    at: At,
+) -> Result<(Vec<Event>, MergeStats)> {
     let mut all: Vec<(u64, usize, usize, Input)> = Vec::new();
     for (f, (name, r)) in inputs.into_iter().enumerate() {
         for (l, rec) in read_inputs(r, &name)?.into_iter().enumerate() {
@@ -259,7 +383,23 @@ pub fn merge_with(
     }
     all.sort_by_key(|&(t, f, l, _)| (t, f, l));
 
-    let mut chain = BlockChain::default();
+    // Each replica's block size from all its stores, so that a prompt sent
+    // before its replica's first store still splits into the right blocks;
+    // and with `At::Admission`, each prompt's admission time.
+    let (admit, block_sizes) = admission_times(&all, default_block_size);
+    if at == At::Admission {
+        for (i, entry) in all.iter_mut().enumerate() {
+            if let Some(&a) = admit.get(&i) {
+                entry.0 = a;
+            }
+        }
+        all.sort_by_key(|&(t, f, l, _)| (t, f, l));
+    }
+
+    let mut chain = BlockChain {
+        block_size: block_sizes,
+        ..BlockChain::default()
+    };
     let mut stats = MergeStats::default();
     // Sessions whose open pause was labelled again, and its new kind.
     let mut relabelled: HashMap<SessionId, bool> = HashMap::new();
@@ -270,7 +410,7 @@ pub fn merge_with(
         }
     };
     let mut out = Vec::with_capacity(all.len());
-    for (_, _, _, rec) in all {
+    for (sort_t, _, _, rec) in all {
         stats.records += 1;
         out.push(match rec {
             Input::Response { ok, .. } => {
@@ -322,7 +462,7 @@ pub fn merge_with(
                 pause_end(t_us, session, user)
             }
             Input::Prompt {
-                t_us,
+                t_us: _,
                 session,
                 replica,
                 token_ids,
@@ -337,9 +477,10 @@ pub fn merge_with(
                     .or_else(|| chain.block_size.get(&replica).copied())
                     .unwrap_or(default_block_size);
                 if bs == 0 {
-                    bail!("prompt at t_us={t_us}: block size is 0");
+                    bail!("prompt at t_us={sort_t}: block size is 0");
                 }
                 let (blocks, tail_tokens, matched) = chain.resolve(&token_ids, bs);
+                let t_us = sort_t;
                 stats.prompts += 1;
                 stats.matched_blocks += matched as u64;
                 stats.new_blocks += (blocks.len() - matched) as u64;
@@ -485,5 +626,101 @@ mod tests {
         assert!(matches!(e[0], Event::ToolStart { .. }));
         let err = merge(vec![input("bad.jsonl", "{\"kind\":\"nope\"}")], 16).unwrap_err();
         assert!(format!("{err:#}").contains("bad.jsonl:1"));
+    }
+
+    /// Session 7 sends a prompt for blocks 100-101 plus a new block. Block
+    /// 101 is evicted while the prompt waits in vLLM's queue; vLLM then
+    /// admits it and stores the new block 102.
+    fn queued_inputs() -> Vec<(String, Box<dyn BufRead>)> {
+        let engine = r#"
+{"kind":"block_stored","t_us":10,"replica":0,"blocks":[100,101],"parent":null,"token_ids":[1,2,3,4],"block_size":2}
+{"kind":"block_removed","t_us":60,"replica":0,"blocks":[101]}
+{"kind":"block_stored","t_us":80,"replica":0,"blocks":[101,102],"parent":100,"token_ids":[3,4,5,6],"block_size":2}
+"#;
+        let harness = r#"
+{"kind":"prompt","t_us":50,"session":7,"replica":0,"token_ids":[1,2,3,4,5,6]}
+{"kind":"response","t_us":95,"session":7,"sent_us":50,"ttft_us":40,"ok":true}
+"#;
+        vec![input("e", engine), input("h", harness)]
+    }
+
+    fn classify(events: &[Event]) -> kvscope_core::RequestReport {
+        let mut c = kvscope_core::Classifier::new();
+        events
+            .iter()
+            .filter_map(|e| c.observe(e).unwrap())
+            .next()
+            .unwrap()
+    }
+
+    #[test]
+    fn requests_are_placed_at_admission() {
+        let (events, _) = merge_at(queued_inputs(), 16, None, At::Admission).unwrap();
+        let t = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Request { t_us, .. } => Some(*t_us),
+                _ => None,
+            })
+            .unwrap();
+        // Just before vLLM stored its blocks at 80, after the eviction at 60.
+        assert_eq!(t, 79);
+        let r = classify(&events);
+        assert_eq!(r.hit_tokens, 2);
+        assert_eq!(r.computed_for(kvscope_core::Cause::Capacity), 2);
+        assert_eq!(r.computed_for(kvscope_core::Cause::Cold), 2);
+    }
+
+    #[test]
+    fn placed_at_send_the_queued_eviction_looks_like_a_hit() {
+        let (events, _) = merge_at(queued_inputs(), 16, None, At::Send).unwrap();
+        let r = classify(&events);
+        assert_eq!(r.hit_tokens, 4);
+        assert_eq!(r.computed_for(kvscope_core::Cause::Capacity), 0);
+    }
+
+    #[test]
+    fn admission_is_no_later_than_the_first_token() {
+        // First token at 50 + 20 = 70, before the store at 80.
+        let mut inputs = queued_inputs();
+        let harness = r#"
+{"kind":"prompt","t_us":50,"session":7,"replica":0,"token_ids":[1,2,3,4,5,6]}
+{"kind":"response","t_us":95,"session":7,"sent_us":50,"ttft_us":20,"ok":true}
+"#;
+        inputs[1] = input("h", harness);
+        let (events, _) = merge_at(inputs, 16, None, At::Admission).unwrap();
+        let t = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Request { t_us, .. } => Some(*t_us),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(t, 70);
+    }
+
+    #[test]
+    fn a_prompt_before_any_store_takes_the_replicas_block_size() {
+        let engine = r#"
+{"kind":"block_stored","t_us":80,"replica":0,"blocks":[100,101],"parent":null,"token_ids":[1,2,3,4],"block_size":2}
+"#;
+        let harness = r#"
+{"kind":"prompt","t_us":50,"session":7,"replica":0,"token_ids":[1,2,3,4]}
+"#;
+        let (events, _) = merge_at(
+            vec![input("e", engine), input("h", harness)],
+            16,
+            None,
+            At::Send,
+        )
+        .unwrap();
+        let bs = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Request { block_size, .. } => Some(*block_size),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(bs, 2, "not the default of 16");
     }
 }
