@@ -41,9 +41,13 @@ These build on the work above rather than replace it:
   from the agent's state when its block was evicted (tool call, user wait,
   other replica, plain capacity), read from vLLM's own KV events with no
   engine fork.
-- **User waits alongside tool calls.** On Claude Code traffic they are the
-  largest single cause of recompute
-  ([results](results.md#cc-traces-tool-calls-and-user-waits)).
+- **User waits and the queue alongside tool calls.** On Claude Code
+  traffic, user waits cost more than tool calls; at realistic density the
+  largest loss of all is blocks evicted while requests wait in the engine's
+  queue ([results](results.md#the-queue)).
+- **Checked against the engine.** kvscope's hit rates match vLLM's own
+  counters, within 0.6% on a run where both were recorded
+  ([results](results.md#checked-against-vllm)).
 - **Real time against compressed time.** The same sessions replayed with
   real and with shrunk pauses: compression hides 92–95% of the pause loss
   ([results](results.md#real-time-against-compressed-time)), so a benchmark

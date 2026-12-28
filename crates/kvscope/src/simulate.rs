@@ -467,7 +467,7 @@ pub fn simulate(input: impl BufRead, cfg: &SimConfig) -> Result<Simulation> {
                 tail_tokens,
                 ..
             } => {
-                block_tokens.get_or_insert(*block_size);
+                block_tokens = Some(*block_size);
                 let bs = u64::from(*block_size);
                 let causes = classifier.block_causes(*session, *replica, blocks);
                 let len = blocks.len() as u64 * bs + u64::from(*tail_tokens);

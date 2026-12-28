@@ -1,6 +1,6 @@
 # Results
 
-Runs from December 24–26, 2026: five on an L40S and seven on an H100 NVL.
+Runs from December 24–28, 2026: five on an L40S and eight on H100 NVLs.
 
 All runs replay real coding-agent sessions against vLLM 0.35.0 serving
 Qwen3-8B (bf16, prefix caching on, YaRN to a 131,072-token context), and
@@ -9,38 +9,51 @@ run works, and why the numbers can be trusted, is in [harness](harness.md).
 The raw files for each run (vLLM's events, the replay's log, the merged log
 and the reports) are kept and can be re-analyzed.
 
+> **Correction, December 28.** An earlier version of this page judged each
+> request's cache hits at the moment the harness sent it. vLLM looks up the
+> cache when it *admits* the request, which under load can be a minute
+> later, and blocks evicted in between were wrongly counted as hits. A run
+> with vLLM's own counters exposed it: kvscope said 66.6% of prompt tokens
+> were served from the GPU cache, vLLM said 47.3%. `kvscope merge` now places
+> each request at its admission, and every run on this page was re-analyzed
+> from its recorded files. Tool-pause and user-wait losses did not change;
+> hit rates fell, and a new, larger loss appeared: blocks evicted while a
+> request waited in vLLM's queue. The tier simulation figures were also
+> recomputed, after fixing a block-size error in them.
+
 ## Summary
 
-- **Whether pauses cost anything depends on how hard the GPU is packed.**
-  With 4 TraceBench agents on an H100 their contexts fit in the cache, and
-  tool pauses caused no recompute at all. With 12 agents the cache filled,
-  and tool pauses caused **77% of all recompute: 18% of every prompt token
-  was work the GPU had already done once.** At 20 agents it was **31%**.
-  The same 4 agents on an L40S, with a third of the memory, lost 12% of
-  prompt tokens to tool pauses.
+- **kvscope now matches vLLM's own numbers.** On the run where vLLM's exact
+  counters were recorded, kvscope's GPU hit tokens are within 0.6% of
+  vLLM's (29,834,944 against 29,999,296). On seven more runs its hit rate is
+  within one point of the one vLLM logs.
+- **Packing agents onto a GPU throws away most of the work.** On an H100
+  with 4 TraceBench agents, 95% of prompt tokens came from the cache. With
+  12 agents it was 50%; with 20, **8%**: the GPU recomputed 92% of
+  everything it was sent. Twelve real Claude Code sessions did the same:
+  95% recomputed.
+- **The biggest single loss is the queue.** A request waiting for vLLM to
+  admit it doesn't protect its cached blocks, so other agents' work evicts
+  them just before they are needed. At 12 agents this cost 26% of all
+  prompt work, at 20 agents 54%, and on 12 Claude Code sessions 69%.
+- **Pauses are the second.** Tool calls cost 18% of prompt work at 12
+  TraceBench agents and 31% at 20; on Claude Code sessions, tool calls and
+  user waits together cost 18%.
 - **Past a point, more agents means less work done.** From 12 to 20
   agents the H100 served 19% fewer prompt tokens in the same two hours,
-  and the median time to first token went from 1.3 s to 64 s: recompute
-  used up the capacity the extra agents were meant to use.
-- **Under pressure, paused sessions absorb nearly all evictions.** At 12
-  and 20 agents, plain `capacity` evictions were under 1% of recompute. vLLM evicts the
-  least recently used blocks, and those belong to sessions waiting on a tool.
-- **Compressed time hides the problem.** Replaying the same sessions with
-  pauses divided by 50, as TraceBench's own benchmark does, cut the
-  tool-pause loss from 18.3% to 1.0% of prompt tokens on the H100 (and from
-  12.0% to 0.9% on the L40S): about 95% of it disappears. It also made
-  latency look far worse than real use (median time to first token 41 s
-  against 1.3 s), because every agent sends at once.
-- **Real Claude Code sessions show the same loss.** On cc-traces at 12
-  sessions, pauses caused 67% of recompute on the H100 and **17.7% of
-  prompt tokens**, against 18.3% for TraceBench at the same density. Tool
-  pauses and user waits split it roughly evenly. Even at 4 sessions,
-  pauses cost 6.1% of prompt tokens: these contexts are much longer than
-  TraceBench's, and users step away for minutes.
-- **The go/no-go gate is passed on both workloads.** `tool_pause` is
-  77–82% of computed tokens on TraceBench under pressure, and 20–36% on
-  cc-traces at 12 sessions (depending on the user-wait cutoff), against a
-  15% threshold.
+  and the median time to first token went from 1.3 s to 64 s.
+- **Compressed time hides the pause loss and inflates the queue loss.**
+  Replaying the same sessions with pauses divided by 50, as TraceBench's own
+  benchmark does, cut the tool-pause loss from 18.3% to 1.0% of prompt
+  tokens, and raised total recompute from 50% to 75%, almost all of it in
+  the queue: a different problem from the one real agents have.
+- **A CPU offload tier helped in a real run.** With vLLM's CPU offload on
+  (64 GB), the same 12-agent workload served 16% more prompt tokens in two
+  hours, and vLLM read 23% of all prompt tokens back from CPU memory instead
+  of recomputing them.
+- **The go/no-go gate is passed, on TraceBench.** Tool pauses are 34–37% of
+  recompute there under pressure, against a 15% threshold. On Claude Code
+  sessions they are below it (6–14%), with user waits adding 9–36%.
 
 ## The hardware
 
@@ -64,64 +77,93 @@ median of three):
 | 98,304 | 13.41 s | 103 ms | 7,400 tok/s |
 | 126,976 | 20.62 s | 125 ms | 6,200 tok/s |
 
-The pod's local disk wrote at 3.8 GB/s and read at 1.1 GB/s (`dd`, one
-stream, direct I/O). At 1.1 GB/s, reading a session's KV back takes about as
-long as recomputing it up to roughly 100k tokens; above that, reading wins.
-A single `dd` stream understates what a parallel reader gets, so the SSD
-simulation will use a range of speeds rather than this one figure.
+A second H100 NVL pod, set up from scratch on December 28, measured the same
+speeds to within 2% at every length.
+
+The first pod's local disk wrote at 3.8 GB/s and read at 1.1 GB/s (`dd`,
+one stream, direct I/O); the second read at only 0.4 GB/s. Local disks vary
+between machines, and one `dd` stream understates what a parallel reader
+gets, so the tier simulation uses a range of speeds rather than either one.
+
+## Checked against vLLM
+
+kvscope's cache hits come from vLLM's KV events and the harness's log; vLLM
+also counts its own hits. The two should agree, and do. vLLM's log line
+`Prefix cache hit rate` is its rate over recent requests; the offload run
+also saved vLLM's exact counters before and after the replay.
+
+| Run | Requests | vLLM | kvscope | kvscope, timed at send (old) |
+|---|---|---|---|---|
+| `h100-tb01-c12-cpu64`, exact counters | 1,157 | 47.3% | 47.0% | 66.6% |
+| `h100-tb01-c4` | 858 | 95.4% | 95.4% | 95.4% |
+| `h100-tb01-c12` | 1,040 | 50.4% | 50.2% | 76.2% |
+| `h100-tb01-c20` | 932 | 11.4% | 8.4% | 62.2% |
+| `h100-tb01-c12-x50` | 1,220 | 17.7% | 25.2% | 94.3% |
+| `h100-cc-c4` | 387 | 87.3% | 86.6% | 86.8% |
+| `h100-cc-c12` | 631 | 9.4% | 5.0% | 73.8% |
+| `tb01-c2` | 379 | 91.6% | 91.5% | 92.6% |
+| `tb01-c4` | 446 | 57.7% | 57.8% | 81.8% |
+| `tb01-c4-x50b` | 489 | 42.6% | 42.6% | 93.5% |
+| `cc-c2` | 116 | 74.1% | 73.5% | 82.5% |
+| `cc-c4` | 154 | 14.2% | 11.1% | 68.7% |
+
+The runs that differ by more than a point are the most crowded. There vLLM's
+logged rate covers only its most recent requests (the compressed H100 run
+had more requests than that window), and it counts a request that vLLM
+preempted and admitted again a second time, with its own blocks then cached.
+Neither applies to the offload run's exact counters.
 
 ## TraceBench: every gap is a tool call
 
 Window 1 of [TraceBench](https://particle.ai/blog/tracebench-agentic), real
 pause lengths unless marked. Two-hour runs; the compressed runs replay the
 same sessions to the end. Its tool gaps have a median of 2.6 s, p95 55 s and
-p99 235 s.
+p99 235 s. Losses are shares of all prompt tokens; `queued` is the part of
+`capacity` lost while requests waited in vLLM's queue (see below).
 
-| Run | GPU | Agents | Pauses | Requests | Cache hits | `tool_pause` share of computed | `tool_pause` share of prompt | TTFT p50 / p95 |
-|---|---|---|---|---|---|---|---|---|
-| `tb01-c2` | L40S | 2 | real | 379 | 92.6% | 15.8% | 1.2% | 0.4 s / 9.9 s |
-| `tb01-c4` | L40S | 4 | real | 446 | 81.8% | 66.0% | 12.0% | 1.4 s / 109 s |
-| `tb01-c4-x50b` | L40S | 4 | ÷50 | 489 | 93.5% | 14.5% | 0.9% | 18 s / 135 s |
-| `h100-tb01-c4` | H100 | 4 | real | 858 | 95.4% | 0.0% | 0.0% | 0.2 s / 1.3 s |
-| `h100-tb01-c12` | H100 | 12 | real | 1,040 | 76.2% | 76.6% | 18.3% | 1.3 s / 91 s |
-| `h100-tb01-c12-x50` | H100 | 12 | ÷50 | 1,220 | 94.3% | 17.9% | 1.0% | 41 s / 135 s |
-| `h100-tb01-c20` | H100 | 20 | real | 932 | 62.2% | 81.5% | 30.8% | 64 s / 173 s |
+| Run | GPU | Agents | Pauses | Requests | Cache hits | Recomputed | `tool_pause` | `capacity` (queued) | `cold` | TTFT p50 / p95 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `tb01-c2` | L40S | 2 | real | 379 | 91.5% | 8.5% | 1.2% | 1.3% (1.0%) | 6.0% | 0.4 s / 9.9 s |
+| `tb01-c4` | L40S | 4 | real | 446 | 57.8% | 42.2% | 12.0% | 24.2% (24.0%) | 6.0% | 1.4 s / 109 s |
+| `tb01-c4-x50b` | L40S | 4 | ÷50 | 489 | 42.6% | 57.4% | 0.9% | 51.3% (51.0%) | 5.3% | 18 s / 135 s |
+| `h100-tb01-c4` | H100 | 4 | real | 858 | 95.4% | 4.6% | 0.0% | 0.1% (0.0%) | 4.6% | 0.2 s / 1.3 s |
+| `h100-tb01-c12` | H100 | 12 | real | 1,040 | 50.2% | 49.8% | 18.3% | 26.0% (26.0%) | 5.5% | 1.3 s / 91 s |
+| `h100-tb01-c12-x50` | H100 | 12 | ÷50 | 1,220 | 25.2% | 74.8% | 1.0% | 69.2% (69.1%) | 4.5% | 41 s / 135 s |
+| `h100-tb01-c20` | H100 | 20 | real | 932 | 8.4% | 91.6% | 30.8% | 54.0% (53.8%) | 6.8% | 64 s / 173 s |
 
 [TripleKV](https://arxiv.org/abs/2611.25112), on different agent
 benchmarks and also on one H100 NVL with up to 20 agents, likewise finds
-that recomputation grows with the number of agents and that the avoidable
-misses come from tool-call pauses ([related work](related-work.md)).
+that recomputation grows with the number of agents
+([related work](related-work.md)).
 
-The rest of the computed tokens are almost all `cold`: first-time prefill
-that no cache could have avoided. `capacity` is 0–4% in every run, and
 `wrong_replica` is 0 throughout, since these runs use a single replica.
-
 TraceBench labels every gap as a tool call, so the user-wait cutoff makes no
-difference to these runs; the 30, 60 and 120 s reports are identical.
+difference to these runs.
 
 ## cc-traces: tool calls and user waits
 
 [SemiAnalysis cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126),
 recorded Claude Code sessions. Gaps longer than 30 minutes are capped
 (`--max-gap 1800`). Main-agent gaps have a median of 5.0 s and p95 229 s,
-and 14.5% of them are 60 s or longer.
+and 14.5% of them are 60 s or longer. Shares of all prompt tokens, at the
+default 60 s user-wait cutoff.
 
-| Run | GPU | Agents | Requests | Cache hits | `tool_pause` | `user_wait` | Pauses, share of prompt | TTFT p50 / p95 |
-|---|---|---|---|---|---|---|---|---|
-| `cc-c2` | L40S | 2 | 116 | 82.5% | 12.2% | 52.9% | 11.4% | 1.3 s / 199 s |
-| `cc-c4` | L40S | 4 | 154 | 68.7% | 23.0% | 49.5% | 22.7% | 148 s / 451 s |
-| `h100-cc-c4` | H100 | 4 | 387 | 86.8% | 11.4% | 34.6% | 6.1% | 0.3 s / 11 s |
-| `h100-cc-c12` | H100 | 12 | 631 | 73.8% | 27.8% | 39.6% | 17.7% | 115 s / 319 s |
+| Run | GPU | Agents | Requests | Cache hits | Recomputed | `tool_pause` | `user_wait` | `capacity` (queued) | `cold` | TTFT p50 / p95 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `cc-c2` | L40S | 2 | 116 | 73.5% | 26.5% | 2.1% | 9.3% | 8.9% (8.9%) | 6.1% | 1.3 s / 199 s |
+| `cc-c4` | L40S | 4 | 154 | 11.1% | 88.9% | 7.2% | 15.5% | 58.0% (57.6%) | 8.3% | 148 s / 451 s |
+| `h100-cc-c4` | H100 | 4 | 387 | 86.6% | 13.4% | 1.5% | 4.6% | 0.8% (0.2%) | 6.5% | 0.3 s / 11 s |
+| `h100-cc-c12` | H100 | 12 | 631 | 5.0% | 95.0% | 7.3% | 10.4% | 69.7% (68.8%) | 7.6% | 115 s / 319 s |
 
-`tool_pause` and `user_wait` are shares of computed tokens, at the default
-60 s user-wait cutoff. cc-traces doesn't say which gaps were tool calls, so
-the split between the two depends on the cutoff; their sum doesn't:
+cc-traces doesn't say which gaps were tool calls, so the split between the
+two depends on the cutoff; their sum doesn't. As shares of recomputed
+tokens:
 
-| Run | 30 s | 60 s | 120 s |
+| Run, tool / user | 30 s | 60 s | 120 s |
 |---|---|---|---|
-| `cc-c4`, tool / user | 10.1% / 62.4% | 23.0% / 49.5% | 27.1% / 45.4% |
-| `h100-cc-c4`, tool / user | 9.1% / 36.9% | 11.4% / 34.6% | 13.8% / 32.2% |
-| `h100-cc-c12`, tool / user | 20.2% / 47.1% | 27.8% / 39.6% | 36.4% / 31.0% |
+| `cc-c4` | 3.5% / 22.0% | 8.1% / 17.4% | 9.5% / 16.0% |
+| `h100-cc-c4` | 8.9% / 36.3% | 11.2% / 34.0% | 13.6% / 31.6% |
+| `h100-cc-c12` | 5.6% / 13.0% | 7.7% / 10.9% | 10.0% / 8.5% |
 
 On TraceBench's labelled tool calls, a 60 s cutoff mislabels 4.7% of tool
 calls as user waits (8.4% at 30 s, 2.4% at 120 s).
@@ -129,16 +171,33 @@ calls as user waits (8.4% at 30 s, 2.4% at 120 s).
 Caveats for these runs:
 
 - **Few sessions.** A two- or three-hour replay covers only 4–15 Claude
-  Code sessions, because each runs for a long time. The numbers describe those
-  sessions, not Claude Code in general.
+  Code sessions, because each runs for a long time. The numbers describe
+  those sessions, not Claude Code in general.
 - **Truncated contexts.** Real sessions grow past the 131,072-token limit,
   so 5–17% of prompt tokens were cut (`--max-model-len`). Longer contexts
   fill the cache faster, so the real loss is likely higher, not lower.
 - **`cc-c4` on the L40S had 8 failed requests,** all at a 600 s client
-  timeout that was raised to 1,800 s afterwards. Its queueing was severe
-  (median time to first token 148 s), so its figures are approximate. The
-  H100 run had no failures.
+  timeout that was raised to 1,800 s afterwards. The H100 runs had none.
 - `h100-cc-c4` ran for 2 hours; the others for 3.
+
+## The queue
+
+vLLM admits a request when it has room for it, and only then looks up its
+cached prefix and protects those blocks. Until then, the request's blocks are
+like any other unreferenced blocks: the least recently used go first when
+another request needs room. A request that has waited a while in the queue is
+exactly such a block owner, so under load vLLM evicts the prefix of the very
+request it is about to run.
+
+kvscope classifies an eviction outside any pause as `capacity`. With
+requests placed at admission, `capacity` therefore includes the blocks lost
+while queued; analyzing the same run with requests placed at send
+(`kvscope merge --at send`) gives the part that was not, and the difference
+is the `queued` figure in the tables. At 12–20 agents nearly all of
+`capacity` is queued.
+
+The queue and the pauses share a remedy: evict knowing which requests are
+about to need their blocks. A queued request needs them soonest of all.
 
 ## Real time against compressed time
 
@@ -146,43 +205,62 @@ Some agentic benchmarks divide recorded pauses to keep clients busy;
 TraceBench divides them by 50. We replayed the same sessions, on the same
 engine, with `--pause-scale 1` and `--pause-scale 0.02`:
 
-| | L40S, 4 agents | H100, 12 agents |
+| Share of prompt tokens | L40S, 4 agents | H100, 12 agents |
 |---|---|---|
-| `tool_pause` share of prompt, real time | 12.0% | 18.3% |
-| `tool_pause` share of prompt, ÷50 | 0.9% | 1.0% |
-| Hidden by compression | 92% | 95% |
+| `tool_pause`, real time | 12.0% | 18.3% |
+| `tool_pause`, ÷50 | 0.9% | 1.0% |
+| Recomputed in all, real time | 42.2% | 49.8% |
+| Recomputed in all, ÷50 | 57.4% | 74.8% |
 | TTFT p50, real time / ÷50 | 1.4 s / 18 s | 1.3 s / 41 s |
 
-A compressed benchmark gets both halves wrong: it hides almost all of the
-pause loss, and it overstates queueing, because agents that would be
-waiting on tools are all sending at once. A change that helps a compressed
-benchmark, such as a scheduler tuned for bursts, need not help real agents,
-and a change that helps real agents, such as keeping paused sessions'
-cache, barely shows up in one.
+Compression hides 92–95% of the pause loss, and replaces it with a larger
+queue loss, because agents that would be waiting on tools all send at once.
+A compressed benchmark measures a different system from the one real agents
+use: a change that helps real agents, such as keeping paused sessions'
+cache, barely shows up in it.
 
 The compressed runs play every session to the end, so they process more
 tokens than the two-hour real-time runs. The comparison uses shares, not
 totals.
 
+## A real CPU offload tier
+
+`h100-tb01-c12-cpu64` repeats `h100-tb01-c12` (12 TraceBench agents, two
+hours) on a freshly set-up H100 NVL pod, with vLLM's own CPU offload on
+(`OffloadingConnector`, 64 GB of host memory). vLLM writes each block to
+CPU when it is first made and, at admission, reads back any part of the
+prefix the GPU has lost.
+
+| | Without offload | With 64 GB CPU offload |
+|---|---|---|
+| Requests in two hours | 1,040 | 1,157 |
+| Prompt tokens served | 54.9M | 63.5M (+16%) |
+| From the GPU cache | 50.2% (kvscope) | 47.3% (vLLM) |
+| Read back from CPU | – | 22.8% (vLLM) |
+| Recomputed | 49.8% | 29.9% (vLLM) |
+
+The tier turned about 40% of what would have been recomputed into reads
+from CPU memory, and the GPU served 16% more prompt tokens in the same time.
+
 ## The go/no-go gate
 
 The work after kvscope (keeping paused sessions' cache, prefetching it back
-from SSD) only pays off if tool pauses cause a meaningful share of the
+from a tier) only pays off if tool pauses cause a meaningful share of the
 waste. The gate: if `tool_pause` is **less than 15%** of computed tokens,
 on both workloads, that line of work stops, and these results are published
 as they are. `user_wait` is reported alongside, since it points to a
 different fix.
 
-**Status: passed on both workloads.** On TraceBench, `tool_pause` is 66%
-(L40S, 4 agents), 77% (H100, 12 agents) and 82% (H100, 20 agents) of
-computed tokens whenever the cache is under pressure, and 0% when it isn't.
-On cc-traces at 12 sessions on the H100 it is 20–36% depending on the
-user-wait cutoff, with `user_wait` a further 31–47%; at 4 sessions it was
-9–14%, below the threshold.
+**Status: passed, on TraceBench.** There `tool_pause` is 28.5% of recompute
+(L40S, 4 agents), 36.7% (H100, 12 agents) and 33.6% (H100, 20 agents), and
+0% when the cache isn't under pressure. On cc-traces it is below the
+threshold: 5.6–10.0% at 12 sessions and 8.9–13.6% at 4 on the H100,
+depending on the user-wait cutoff, with `user_wait` a further 8.5–36.3%.
+Before the correction above, the queued losses were counted as hits, which
+made `tool_pause` a much larger share (66–82% on TraceBench).
 
-The result is conditional: at low density there is nothing to recover. The
-question for a deployment is how many agents' contexts share one GPU's
-cache, and kvscope answers it from that deployment's own traffic.
+The larger finding is the queue: at realistic density it is the biggest
+avoidable loss on both workloads.
 
 ## Tier simulation
 
@@ -190,62 +268,56 @@ cache, and kvscope answers it from that deployment's own traffic.
 cache: what vLLM evicts goes to CPU memory or SSD, and a later request
 reads it back instead of recomputing it. How it works, and what it leaves
 out, is in [Tier simulation](simulation.md). Prefill times come from the
-H100 calibration above. These are estimates, not measurements: they leave
-out queueing and the agents speeding up, so they understate the latency
-gain and say nothing yet about throughput. One real run with vLLM's CPU
-offload is planned to check them.
+H100 calibration above. These are estimates: they leave out queueing and
+the agents speeding up.
 
-**Most of the recompute is recoverable.** With 64 GB of CPU memory per GPU
-(per replica), about four-fifths of the GPU's prefill time would have been
-saved under pressure. What's left is almost all `cold`.
+**A tier big enough to hold what is evicted recovers nearly all of it.**
+With requests timed at admission, the evicted blocks include those lost in
+the queue, and a tier holds those too:
 
-| Run | Prefill time, no tier | Computed, no tier | Computed with 64 GB CPU | Prefill saved | Writes |
+| Run | Prefill time, no tier | Recomputed, no tier | 64 GB CPU | 128 GB CPU | 256 GB CPU |
 |---|---|---|---|---|---|
-| `h100-tb01-c12` | 1,428 s | 23.8% | 5.5% | 1,160 s (81%) | 1.5 TB/day |
-| `h100-tb01-c20` | 1,688 s | 37.8% | 6.8% | 1,425 s (85%) | 1.5 TB/day |
-| `h100-cc-c12` | 1,543 s | 26.2% | 8.1–8.7% | 1,114–1,161 s (72–75%) | 1.2–1.4 TB/day |
+| `h100-tb01-c12` | 3,153 s | 49.8% | 12.3% (78% saved) | 5.7% (91%) | 5.5% (91%) |
+| `h100-tb01-c20` | 4,351 s | 91.6% | 45.0% (51%) | 14.1% (85%) | 6.8% (94%) |
+| `h100-cc-c12` | 5,632 s | 95.0% | 60.4% (35%) | 25.7% (73%) | 8.8% (92%) |
 
-Ranges are LRU to pause-aware eviction. At 4 agents there is nothing to
-recover (1.5% of prefill time on TraceBench).
+Recomputed is the share of prompt tokens; in brackets, the share of prefill
+time saved. Written on eviction, LRU eviction in the tier.
 
-**Pause-aware eviction matters when the tier is small.** A two-hour run
-evicts about 125 GB of KV, so a 64 GB tier holds nearly all of what comes
-back, and both policies do the same. With 16 GB, protecting the blocks of
-paused sessions recovers much more:
+**Checked against the real run, the simulator gets the shape right and the
+64 GB point wrong.** Replaying `h100-tb01-c12-cpu64` with a 64 GB tier
+written the way vLLM writes (`--write-through`), it predicts 9.1M tokens
+read back from CPU; vLLM read 14.5M, so the estimate is about 37% low. At
+this load 64 GB holds about 434,000 tokens, slightly less than the GPU's
+own cache, and the result is on a steep part of the curve: 1.0M at 32 GB,
+9.1M at 64 GB, 22.8M at 96 GB, then flat at about 30M from 128 GB up. Small
+differences in what vLLM chooses to store move it a lot there. Above about
+128 GB every variant agrees.
 
-| Run, 16 GB CPU tier | LRU | Pause-aware |
-|---|---|---|
-| `h100-tb01-c12`, prefill saved | 77.3% | 80.8% |
-| `h100-tb01-c20`, prefill saved | 77.4% | 82.3% |
-| `h100-cc-c12`, prefill saved | 34.1% | 61.8% |
+**Protecting paused sessions in the tier doesn't help.** A tier policy that
+evicts the blocks of running sessions before those of paused ones did worse
+than LRU when the tier was small (on `h100-cc-c12` with 64 GB, 15% of
+prefill time saved against 35%), because the running sessions include the
+queued ones, now the largest loss. A policy that protects any session about
+to come back, queued or paused, is the next thing to try.
 
-The gap is widest on Claude Code sessions, whose user waits are long: LRU
-drops a waiting session's blocks before it returns. A small tier also
-writes far more (7–15 TB/day against 1.5), because blocks churn through it.
-
-**How the tier is filled matters as much as its policy when it is small.**
-vLLM's own CPU offload writes every block when it is made, not when the
-GPU drops it, so a small tier fills with blocks the GPU still holds. On
-`h100-tb01-c12` with 16 GB and LRU, that saves 40% of prefill time against
-77% when only evicted blocks are written. With 64 GB both save 81%.
-
-**SSD speed decides latency, not savings.** Every tier with room saves the
-same prefill time; the read speed decides whether a resumed request starts
-sooner or later.
+**SSD speed decides latency, not savings.** A tier with room saves the same
+prefill time whatever its speed; the read speed decides whether a resumed
+request starts sooner or later.
 
 | Tier, `h100-tb01-c12` | TTFT change, median | Slowest 5% | Median with prefetch |
 |---|---|---|---|
-| CPU memory, 25 GB/s | −2.7 s | −0.2 s | −2.9 s |
-| SSD, 5 GB/s | −2.0 s | −0.1 s | −2.9 s |
-| SSD at the pod's 1.1 GB/s | +0.8 s | +2.1 s | −2.9 s |
+| CPU memory, 25 GB/s | −3.8 s | −0.3 s | −4.1 s |
+| SSD, 5 GB/s | −2.8 s | −0.2 s | −4.0 s |
+| SSD at 1.1 GB/s (the first pod's disk) | +1.4 s | +2.2 s | −4.0 s |
 
 These are changes for the requests that read from the tier: read time minus
-the prefill time saved. At the 1.1 GB/s this pod's disk measured, reading
-a long context back is slower than recomputing it, so the GPU is freed but
-the agent waits longer, unless the read is started during the pause. The
-other runs look the same: on `h100-cc-c12` the median is −3.4 s from CPU
-memory and about 0 s from the pod's SSD, with the slowest 5% at +2.1 s.
+the prefill time saved, without queueing. At 1.1 GB/s reading a long
+context back is slower than recomputing it, so the GPU is freed but the
+agent waits longer, unless the read is started during the pause or while the
+request is queued.
 
-**SSD endurance is not the limit.** With room to spare, the tier takes
-1.1–1.5 TB a day, within a 2 TB data-center drive rated at one drive write
-per day.
+**SSD endurance needs planning.** With room to spare, the tier takes about
+5–6 TB a day at these loads, so a drive rated at one drive write per day
+needs to hold 5–6 TB; a small tier churns far more (26–57 TB a day at
+64 GB).

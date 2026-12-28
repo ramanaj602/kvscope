@@ -35,7 +35,9 @@ For a request from session `S` on replica `R`:
       eviction happened while `S` was waiting on its user. (Added after
       research on public agent traces; see [below](#why-user_wait-exists).)
    5. `capacity`: anything else (evicted outside `S`'s pauses, or by a
-      cache reset).
+      cache reset). A trace from `kvscope merge` places each request where
+      the engine admitted it, so this includes blocks evicted while the
+      request waited in the engine's queue, which under load is most of it.
 3. **After the first miss, cached blocks inherit its cause.** A block still
    cached on `R` but after a miss can't be reused, so it takes the cause of
    the first missed block.
