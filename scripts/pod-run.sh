@@ -27,6 +27,10 @@
 #                   ($WORK/traces.jsonl, or $WORK/tracebench/data/window-001.json.gz)
 #   CUTOFFS         user-wait cutoffs to report, seconds     (30 60 120)
 #   VLLM_ARGS       more arguments for `vllm serve`
+#   OFFLOAD_GB      turn on vLLM's CPU offload with this many GB (10^9 bytes)
+#                   of pinned host memory, to check `kvscope simulate`; the
+#                   run then also records the tokens vLLM read back from CPU
+#                   and the simulator's estimate for the same run
 #   DISK_TEST_DIR   where `calibrate` tests the disk          ($WORK)
 #                   On a network volume, point it at local disk (e.g. /root)
 #
@@ -47,6 +51,7 @@ case $TRACE_FORMAT in
 esac
 read -r -a CUTOFFS <<<"${CUTOFFS:-30 60 120}"
 read -r -a EXTRA_VLLM <<<"${VLLM_ARGS:-}"
+OFFLOAD_GB=${OFFLOAD_GB:-}
 
 # Qwen3-8B is trained for 40,960 positions. Past that, vLLM must stretch the
 # model's rotary positions with YaRN, Qwen's documented method (factor 4 over
@@ -68,6 +73,27 @@ if [[ -z ${HF_OVERRIDES+set} ]]; then
 fi
 override_args=()
 [[ -n $HF_OVERRIDES ]] && override_args=(--hf-overrides "$HF_OVERRIDES")
+
+# vLLM's own CPU offload (the OffloadingConnector), at the GPU's block size,
+# so that what it can read back lines up with what `kvscope simulate`
+# models. It writes prompt blocks to CPU as they are made and evicts LRU.
+offload_args=()
+if [[ -n $OFFLOAD_GB ]]; then
+  [[ $OFFLOAD_GB =~ ^[0-9]+$ && $OFFLOAD_GB -gt 0 ]] ||
+    { echo "error: OFFLOAD_GB must be a whole number of GB" >&2; exit 2; }
+  offload_bytes=$((OFFLOAD_GB * 1000000000))
+  # Pinned host memory has to fit in what the container may use, with room
+  # for vLLM itself.
+  avail=$(awk '/MemAvailable/ {print $2 * 1024}' /proc/meminfo)
+  limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+  [[ $limit =~ ^[0-9]+$ ]] && ((limit < avail)) && avail=$limit
+  if ((offload_bytes > avail * 3 / 4)); then
+    echo "error: OFFLOAD_GB=$OFFLOAD_GB is more than 3/4 of the $((avail / 1000000000)) GB this pod can use" >&2
+    exit 2
+  fi
+  offload_args=(--kv-transfer-config "{\"kv_connector\": \"OffloadingConnector\", \"kv_role\": \"kv_both\",
+    \"kv_connector_extra_config\": {\"cpu_bytes_to_use\": $offload_bytes}}")
+fi
 
 export RUSTUP_HOME="$WORK/.rustup" CARGO_HOME="$WORK/.cargo" HF_HOME="$WORK/.hf"
 KVSCOPE="$WORK/kvscope/target/release/kvscope"
@@ -145,6 +171,7 @@ fi
   echo "replay args: ${replay_args[*]}"
   echo "hf overrides: ${HF_OVERRIDES:-none}"
   echo "vllm args: ${EXTRA_VLLM[*]:-}"
+  echo "cpu offload: ${OFFLOAD_GB:-none}${OFFLOAD_GB:+ GB}"
   nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null |
     sed 's/^/gpu: /' || true
 } >"$OUT/meta.txt"
@@ -159,7 +186,7 @@ vllm serve "$MODEL" \
   --max-model-len "$MAX_MODEL_LEN" --gpu-memory-utilization "$GPU_MEM" \
   --kv-events-config "{\"enable_kv_cache_events\": true, \"publisher\": \"zmq\",
     \"endpoint\": \"tcp://*:5557\", \"replay_endpoint\": \"tcp://127.0.0.1:5558\"}" \
-  "${override_args[@]}" "${EXTRA_VLLM[@]}" >"$OUT/vllm.log" 2>&1 &
+  "${override_args[@]}" "${offload_args[@]}" "${EXTRA_VLLM[@]}" >"$OUT/vllm.log" 2>&1 &
 pids+=($!)
 
 # Weights download on the first run, so allow a while.
@@ -176,6 +203,10 @@ log "vLLM is up"
 kv=$(grep -hoE "Available KV cache memory: [0-9.]+ GiB|GPU KV cache size: [0-9,]+ tokens" \
   "$OUT/vllm.log" | sort -u | paste -sd ';' - || true)
 echo "kv cache: ${kv:-not reported by vLLM}" | tee -a "$OUT/meta.txt" | sed 's/^/  /'
+
+# vLLM's counters before the replay; the same after it gives what this run
+# did (prompt tokens, and hit tokens by the tier that served them).
+curl -sf "http://127.0.0.1:$HTTP_PORT/metrics" >"$OUT/metrics-start.prom" || true
 
 # Calibration: the GPU's prefill speed at several prompt lengths, measured
 # one prompt at a time on the idle server, and the disk's speed, for the
@@ -247,6 +278,7 @@ sleep 1
 # Let the last KV events arrive, then stop the listener so it writes its
 # summary, and stop vLLM.
 sleep 5
+curl -sf "http://127.0.0.1:$HTTP_PORT/metrics" >"$OUT/metrics-end.prom" || true
 kill -INT "$listener" 2>/dev/null || true
 wait "$listener" 2>/dev/null || true
 kill -INT "${pids[0]}" 2>/dev/null || true
@@ -276,4 +308,29 @@ for cut in "${CUTOFFS[@]}"; do
   echo "=== user-wait cutoff ${cut}s ==="
   cat "$OUT/report-$cut.txt"
 done | tee -a "$OUT/run.log"
+
+# What vLLM itself counted: with CPU offload on, the tokens it read back
+# from CPU (source "host"). kvscope sees a block read back from CPU as a
+# new block on the GPU, like a recomputed one, so this is where the real
+# saving shows.
+if [[ -s $OUT/metrics-start.prom && -s $OUT/metrics-end.prom ]]; then
+  python3 "$WORK/kvscope/scripts/vllm-metrics.py" "$OUT/metrics-start.prom" \
+    "$OUT/metrics-end.prom" | tee "$OUT/vllm-counts.txt" | tee -a "$OUT/run.log"
+fi
+
+# With offload on, the simulator's estimate for this same run, with the same
+# tier, to set beside vLLM's count.
+if [[ -n $OFFLOAD_GB ]]; then
+  prefill=$(find "$WORK/results" -maxdepth 2 -path '*calibrate-*' -name prefill.csv 2>/dev/null | sort | tail -1)
+  prefill_args=()
+  [[ -n $prefill ]] && prefill_args=(--prefill "$prefill")
+  {
+    echo
+    echo "=== kvscope simulate, CPU tier of $OFFLOAD_GB GB, LRU ==="
+    "$KVSCOPE" simulate "$OUT/run-$first.jsonl" --tier "cpu:$OFFLOAD_GB:25:25" --policy lru \
+      "${prefill_args[@]}"
+  } | tee "$OUT/simulate.txt" | tee -a "$OUT/run.log"
+  "$KVSCOPE" simulate --json "$OUT/run-$first.jsonl" --tier "cpu:$OFFLOAD_GB:25:25" \
+    --policy lru "${prefill_args[@]}" >"$OUT/simulate.json"
+fi
 log "results in $OUT"
