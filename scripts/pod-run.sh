@@ -326,11 +326,11 @@ if [[ -n $OFFLOAD_GB ]]; then
   [[ -n $prefill ]] && prefill_args=(--prefill "$prefill")
   {
     echo
-    echo "=== kvscope simulate, CPU tier of $OFFLOAD_GB GB, LRU ==="
-    "$KVSCOPE" simulate "$OUT/run-$first.jsonl" --tier "cpu:$OFFLOAD_GB:25:25" --policy lru \
+    echo "=== kvscope simulate, CPU tier of $OFFLOAD_GB GB, LRU, written on store as vLLM does ==="
+    "$KVSCOPE" simulate "$OUT/run-$first.jsonl" --tier "cpu:$OFFLOAD_GB:25:25" --policy lru --write-through \
       "${prefill_args[@]}"
   } | tee "$OUT/simulate.txt" | tee -a "$OUT/run.log"
-  "$KVSCOPE" simulate --json "$OUT/run-$first.jsonl" --tier "cpu:$OFFLOAD_GB:25:25" \
+  "$KVSCOPE" simulate --json --write-through "$OUT/run-$first.jsonl" --tier "cpu:$OFFLOAD_GB:25:25" \
     --policy lru "${prefill_args[@]}" >"$OUT/simulate.json"
 fi
 log "results in $OUT"
