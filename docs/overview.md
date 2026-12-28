@@ -19,7 +19,8 @@ recomputes the whole prefix, which costs GPU time and delays the first
 output token.
 
 Engines report hit rates. They don't report *why* a miss happened, and each
-reason has a different fix.
+reason has a different fix. Those fixes exist in other systems; see
+[Related work](related-work.md).
 
 ## What kvscope measures
 
@@ -41,7 +42,6 @@ The exact rules are in [How tokens are classified](classification.md).
 ## What it doesn't do
 
 - It doesn't change engine behavior. It observes events and reports.
-- It doesn't measure latency or throughput. Those come from the engine's
-  own metrics, alongside kvscope's counts.
-- It counts tokens, not time. A computed token's cost depends on the model
-  and hardware.
+- Its classifier counts tokens, not time. `kvscope replay` records each
+  request's time to first token and total time alongside, and
+  `kvscope calibrate` measures what a computed token costs on a given GPU.

@@ -87,6 +87,11 @@ p99 235 s.
 | `h100-tb01-c12-x50` | H100 | 12 | ÷50 | 1,220 | 94.3% | 17.9% | 1.0% | 41 s / 135 s |
 | `h100-tb01-c20` | H100 | 20 | real | 932 | 62.2% | 81.5% | 30.8% | 64 s / 173 s |
 
+[TripleKV](https://arxiv.org/abs/2611.25112), on different agent
+benchmarks and also on one H100 NVL with up to 20 agents, likewise finds
+that recomputation grows with the number of agents and that the avoidable
+misses come from tool-call pauses ([related work](related-work.md)).
+
 The rest of the computed tokens are almost all `cold`: first-time prefill
 that no cache could have avoided. `capacity` is 0–4% in every run, and
 `wrong_replica` is 0 throughout, since these runs use a single replica.
