@@ -11,9 +11,10 @@
 | Shared-memory event log | [`crates/mrmw-ring`](../crates/mrmw-ring) | Done. Lock-free multi-writer ring; checked with Miri, Loom and stress tests on x86 and ARM |
 | Event model and classifier | [`crates/kvscope-core`](../crates/kvscope-core) | Done. Trace format, streaming classifier, naive reference, property tests |
 | Lean model and proofs | [`proofs/`](../proofs) | Done. Four properties proved; the compiled model agrees with the Rust classifier on random traces |
-| vLLM listener | [`crates/kvscope`](../crates/kvscope) (`listen-vllm`) | Done. Decodes vLLM's ZMQ event stream (both event encodings), fills gaps by replay; tested against a fake vLLM, not yet against a real one |
+| vLLM listener | [`crates/kvscope`](../crates/kvscope) (`listen-vllm`) | Done. Decodes vLLM's ZMQ event stream (both event encodings), fills gaps by replay; run against vLLM 0.35 on L40S and H100 GPUs, and on a two-replica hybrid model |
 | Merge and analyze | [`crates/kvscope`](../crates/kvscope) (`merge`, `analyze`) | Done |
-| Agent harness | [`crates/kvscope`](../crates/kvscope) (`replay`) | Done. Replays public Claude Code traces against vLLM's completions API ([how](harness.md)); tested against a fake vLLM, not yet against a real one |
+| Agent harness | [`crates/kvscope`](../crates/kvscope) (`replay`) | Done. Replays Claude Code (cc-traces) and TraceBench sessions against vLLM's completions API with their real pauses ([how](harness.md)); run against vLLM 0.35 |
+| Tier simulator | [`crates/kvscope`](../crates/kvscope) (`simulate`) | Done. Replays a merged run against a CPU-memory or SSD tier under the GPU cache ([how](simulation.md)); a real offload run to check it is planned |
 
 ## Event flow
 

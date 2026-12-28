@@ -9,6 +9,7 @@
 | [The agent harness](harness.md) | How `kvscope replay` turns public agent traces into a vLLM workload, and what it can't reproduce |
 | [Running kvscope](running.md) | Building, testing, and (from v0.1.0) recording and analyzing a run |
 | [Results](results.md) | Measurements from real agent workloads, and the go/no-go gate |
+| [Tier simulation](simulation.md) | `kvscope simulate`: what a CPU-memory or SSD tier would have saved, and how the estimate is made |
 | [Related work](related-work.md) | Systems that already fix parts of the problem, and how kvscope relates to them |
 | [Verification](verification.md) | How the code is checked: tests, Miri, Loom, mutation checks, Lean |
 

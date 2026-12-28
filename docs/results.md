@@ -184,8 +184,62 @@ The result is conditional: at low density there is nothing to recover. The
 question for a deployment is how many agents' contexts share one GPU's
 cache, and kvscope answers it from that deployment's own traffic.
 
-## SSD tier simulation
+## Tier simulation
 
-> **Not yet written.** Replaying these merged runs against a simulated SSD
-> tier, comparing no tier, LRU eviction, and eviction that protects paused
-> sessions, using the prefill speeds above and a range of SSD speeds.
+`kvscope simulate` replays each merged run against a tier under the GPU
+cache: what vLLM evicts goes to CPU memory or SSD, and a later request
+reads it back instead of recomputing it. How it works, and what it leaves
+out, is in [Tier simulation](simulation.md). Prefill times come from the
+H100 calibration above. These are estimates, not measurements: they leave
+out queueing and the agents speeding up, so they understate the latency
+gain and say nothing yet about throughput. One real run with vLLM's CPU
+offload is planned to check them.
+
+**Most of the recompute is recoverable.** With 64 GB of CPU memory per GPU
+(per replica), about four-fifths of the GPU's prefill time would have been
+saved under pressure. What's left is almost all `cold`.
+
+| Run | Prefill time, no tier | Computed, no tier | Computed with 64 GB CPU | Prefill saved | Writes |
+|---|---|---|---|---|---|
+| `h100-tb01-c12` | 1,428 s | 23.8% | 5.5% | 1,160 s (81%) | 1.5 TB/day |
+| `h100-tb01-c20` | 1,688 s | 37.8% | 6.8% | 1,425 s (85%) | 1.5 TB/day |
+| `h100-cc-c12` | 1,543 s | 26.2% | 8.1–8.7% | 1,114–1,161 s (72–75%) | 1.2–1.4 TB/day |
+
+Ranges are LRU to pause-aware eviction. At 4 agents there is nothing to
+recover (1.5% of prefill time on TraceBench).
+
+**Pause-aware eviction matters when the tier is small.** A two-hour run
+evicts about 125 GB of KV, so a 64 GB tier holds nearly all of what comes
+back, and both policies do the same. With 16 GB, protecting the blocks of
+paused sessions recovers much more:
+
+| Run, 16 GB CPU tier | LRU | Pause-aware |
+|---|---|---|
+| `h100-tb01-c12`, prefill saved | 77.3% | 80.8% |
+| `h100-tb01-c20`, prefill saved | 77.4% | 82.3% |
+| `h100-cc-c12`, prefill saved | 34.1% | 61.8% |
+
+The gap is widest on Claude Code sessions, whose user waits are long: LRU
+drops a waiting session's blocks before it returns. A small tier also
+writes far more (7–15 TB/day against 1.5), because blocks churn through it.
+
+**SSD speed decides latency, not savings.** Every tier with room saves the
+same prefill time; the read speed decides whether a resumed request starts
+sooner or later.
+
+| Tier, `h100-tb01-c12` | TTFT change, median | Slowest 5% | Median with prefetch |
+|---|---|---|---|
+| CPU memory, 25 GB/s | −2.7 s | −0.2 s | −2.9 s |
+| SSD, 5 GB/s | −2.0 s | −0.1 s | −2.9 s |
+| SSD at the pod's 1.1 GB/s | +0.8 s | +2.1 s | −2.9 s |
+
+These are changes for the requests that read from the tier: read time minus
+the prefill time saved. At the 1.1 GB/s this pod's disk measured, reading
+a long context back is slower than recomputing it, so the GPU is freed but
+the agent waits longer, unless the read is started during the pause. The
+other runs look the same: on `h100-cc-c12` the median is −3.4 s from CPU
+memory and about 0 s from the pod's SSD, with the slowest 5% at +2.1 s.
+
+**SSD endurance is not the limit.** With room to spare, the tier takes
+1.1–1.5 TB a day, within a 2 TB data-center drive rated at one drive write
+per day.

@@ -290,6 +290,44 @@ impl Classifier {
         }
     }
 
+    /// The cause of each of a request's full blocks as things stand now:
+    /// `None` for a block in the cached prefix, else why it must be
+    /// computed. This is what [`Classifier::observe`] uses for a
+    /// [`Event::Request`]; it is public so that tools such as a tier
+    /// simulator can attribute individual blocks. A request doesn't change
+    /// the cache state, so calling this just before or after observing the
+    /// request gives the same answer.
+    pub fn block_causes(
+        &self,
+        session: SessionId,
+        replica: ReplicaId,
+        blocks: &[BlockHash],
+    ) -> Vec<Option<Cause>> {
+        // Cached prefix length, then the first miss's cause carries over.
+        let hits = blocks
+            .iter()
+            .take_while(|&&b| self.held_by(replica, b))
+            .count();
+        let mut out = vec![None; hits];
+        let mut prefix_cause: Option<Cause> = None;
+        for &b in &blocks[hits..] {
+            let c = if self.held_by(replica, b) {
+                // Cached, but after a miss: unusable. Inherit the first cause.
+                prefix_cause.expect("a miss precedes any block after the hit prefix")
+            } else {
+                self.miss_cause(session, replica, b)
+            };
+            prefix_cause.get_or_insert(c);
+            out.push(Some(c));
+        }
+        out
+    }
+
+    /// Whether `replica` holds `block` right now.
+    pub fn holds(&self, replica: ReplicaId, block: BlockHash) -> bool {
+        self.held_by(replica, block)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn classify(
         &self,
@@ -303,20 +341,9 @@ impl Classifier {
     ) -> RequestReport {
         let bs = u64::from(block_size);
         let mut computed = [0u64; Cause::COUNT];
-        // Cached prefix length, then the first miss's cause carries over.
-        let hits = blocks
-            .iter()
-            .take_while(|&&b| self.held_by(replica, b))
-            .count();
-        let mut prefix_cause: Option<Cause> = None;
-        for &b in &blocks[hits..] {
-            let c = if self.held_by(replica, b) {
-                // Cached, but after a miss: unusable. Inherit the first cause.
-                prefix_cause.expect("a miss precedes any block after the hit prefix")
-            } else {
-                self.miss_cause(session, replica, b)
-            };
-            prefix_cause.get_or_insert(c);
+        let causes = self.block_causes(session, replica, blocks);
+        let hits = causes.iter().take_while(|c| c.is_none()).count();
+        for c in causes.into_iter().flatten() {
             computed[c.index()] += bs;
         }
         computed[Cause::Cold.index()] += u64::from(tail_tokens);

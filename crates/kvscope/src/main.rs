@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use kvscope::{analyze, calibrate, listen, merge, replay, tracebench};
+use kvscope::{analyze, calibrate, listen, merge, replay, simulate, tracebench};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::PathBuf;
@@ -182,6 +182,44 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Estimate what a CPU-memory or SSD tier under the GPU cache would
+    /// have saved on a merged run.
+    Simulate {
+        trace: PathBuf,
+        /// A tier to simulate, NAME:CAPACITY_GB:READ_GBPS:WRITE_GBPS per
+        /// replica, repeatable. The default compares CPU memory with SSDs
+        /// at three speeds.
+        #[arg(long = "tier", default_values_t = default_tiers())]
+        tiers: Vec<simulate::TierSpec>,
+        /// Eviction policies for the tier, repeatable.
+        #[arg(long = "policy", value_enum, default_values_t = [simulate::Policy::Lru, simulate::Policy::PauseAware])]
+        policies: Vec<simulate::Policy>,
+        /// `prefill.csv` from `kvscope calibrate`, for prefill time by prompt
+        /// length. Without it, --prefill-tps is used for every prompt.
+        #[arg(long)]
+        prefill: Option<PathBuf>,
+        /// Prefill speed when no --prefill file is given.
+        #[arg(long, default_value_t = 10_000.0)]
+        prefill_tps: f64,
+        /// KV-cache bytes per token (the default is Qwen3-8B's).
+        #[arg(long, default_value_t = simulate::QWEN3_8B_KV_BYTES_PER_TOKEN)]
+        kv_bytes_per_token: u64,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn default_tiers() -> Vec<simulate::TierSpec> {
+    [
+        "cpu:256:25:25",
+        "ssd-2:2000:2:2",
+        "ssd-5:2000:5:3",
+        "ssd-10:2000:10:6",
+    ]
+    .iter()
+    .map(|s| s.parse().expect("valid default tier"))
+    .collect()
 }
 
 /// Trace formats `replay` reads.
@@ -370,6 +408,32 @@ async fn main() -> Result<()> {
                     "kvscope: warning: {} requests failed (see the response records). Their prompts are in the log, but vLLM may have computed only part of them before the replay gave up, so the run's recompute figures are approximate for those requests",
                     stats.failed_requests
                 );
+            }
+        }
+        Cmd::Simulate {
+            trace,
+            tiers,
+            policies,
+            prefill,
+            prefill_tps,
+            kv_bytes_per_token,
+            json,
+        } => {
+            let prefill = match prefill {
+                Some(p) => simulate::PrefillCurve::from_csv(open(&p)?)?,
+                None => simulate::PrefillCurve::flat(prefill_tps),
+            };
+            let cfg = simulate::SimConfig {
+                tiers,
+                policies,
+                kv_bytes_per_token,
+                prefill,
+            };
+            let sim = simulate::simulate(open(&trace)?, &cfg)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&sim)?);
+            } else {
+                print!("{}", simulate::render(&sim));
             }
         }
         Cmd::Analyze {
