@@ -89,8 +89,8 @@ A run is recorded as separate logs, then merged into one trace:
    prompt's blocks during its prefill; a prompt stamped at completion sorts
    after those stores and its own blocks look like cache hits.
 
-   > **Not yet written.** The hardware and models used for the published
-   > results.
+   The hardware, model and settings behind the published numbers are in
+   [Reproduce the published results](#reproduce-the-published-results).
 
 4. **Merge** the engine logs and the harness log into one trace:
 
@@ -172,6 +172,15 @@ prompts run off the model's position table and vLLM crashes. Other models
 need their own `HF_OVERRIDES`, or a `MAX_MODEL_LEN` within their trained
 length.
 
+`OFFLOAD_GB=64` turns on vLLM's own CPU offload with 64 GB of pinned host
+memory, after checking that the pod can spare it. Every run records vLLM's
+counters before and after the replay; in `vllm-counts.txt` the `host` line
+is the tokens vLLM read back from CPU memory instead of recomputing. kvscope
+sees such a block as a new block on the GPU, like a recomputed one, so this
+count is where an offload tier's saving shows. With `OFFLOAD_GB` set, the
+run also writes `simulate.txt`: [`kvscope simulate`](simulation.md) on the
+same run with the same tier, to set beside vLLM's count.
+
 Without a GPU, `scripts/test-pod-scripts.sh` runs the same scripts against
 `scripts/fake-vllm.py`, which speaks vLLM's HTTP API and KV-event stream
 with a small simulated cache. CI runs it on every push.
@@ -209,5 +218,77 @@ models can use hundreds of tokens per block) they can be a large share of
 
 ## Reproduce the published results
 
-> **Not yet written.** At v0.1.0 this section will give step-by-step
-> instructions to reproduce [Results](results.md) on a fresh GPU machine.
+Every number in [Results](results.md) comes from the steps below, on one
+GPU, with nothing changed between runs but the arguments shown.
+
+**What was used.** vLLM 0.35.0 serving Qwen/Qwen3-8B in bf16, with prefix
+caching on (vLLM's default), `--gpu-memory-utilization 0.90`, a 131,072-token
+context through YaRN rope scaling, and KV events on. The published H100 runs
+used a RunPod H100 NVL (94 GB, a 472,064-token KV cache); the first runs used
+an L40S (48 GB, 169,472 tokens). The traces are window 1 of TraceBench and the
+SemiAnalysis cc-traces, as `pod-setup.sh` downloads them.
+
+**Time and cost.** Setup takes 30–45 minutes, mostly downloading vLLM and the
+model. Each TraceBench run takes about 2 hours 15 minutes and each cc-traces
+run about 3 hours 15 minutes, including vLLM's start. All the H100 runs
+together take about 17 GPU hours, around $55 at $3.19 an hour.
+
+1. **Rent the machine.** An H100 NVL with a 100 GB volume at `/workspace`.
+   A different GPU gives a different cache size, and the cache size decides
+   how much is evicted: the results compare runs on the same GPU only.
+
+2. **Set up**, in `tmux`:
+
+   ```sh
+   curl -sSfO https://raw.githubusercontent.com/ramanaj602/kvscope/main/scripts/pod-setup.sh
+   KVSCOPE_REF=v0.1.0 bash pod-setup.sh
+   ```
+
+   Check the printed pause lengths: for TraceBench window 1, tool gaps of
+   p50 2.6 s, p95 55 s and p99 235 s.
+
+3. **Check the chain and calibrate:**
+
+   ```sh
+   S=/workspace/kvscope/scripts/pod-run.sh
+   $S smoke
+   DISK_TEST_DIR=/root $S calibrate
+   ```
+
+   `smoke` should end with `0 failed` and a report; `calibrate` writes the
+   prefill speeds the simulator uses. On a network volume, `DISK_TEST_DIR`
+   points the disk test at the pod's local disk.
+
+4. **The runs.** Each command waits for the one before; check `meta.txt`
+   in the first run's folder for `H100 NVL` and `472,064 tokens`.
+
+   ```sh
+   S=/workspace/kvscope/scripts/pod-run.sh
+   TB="TRACE_FORMAT=tracebench TRACES=/workspace/tracebench/data/window-001.json.gz"
+   env $TB $S run h100-tb01-c4  --concurrency 4  --duration 7200
+   env $TB $S run h100-tb01-c12 --concurrency 12 --duration 7200
+   env $TB $S run h100-tb01-c20 --concurrency 20 --duration 7200
+   n=$(awk '/^sessions/ {print $2; exit}' /workspace/results/h100-tb01-c12/replay.txt)
+   env $TB $S run h100-tb01-c12-x50 --concurrency 12 --pause-scale 0.02 --limit "$n"
+   $S run h100-cc-c4  --concurrency 4  --max-gap 1800 --duration 7200
+   $S run h100-cc-c12 --concurrency 12 --max-gap 1800 --duration 10800
+   env $TB OFFLOAD_GB=64 $S run h100-tb01-c12-cpu64 --concurrency 12 --duration 7200
+   ```
+
+   The compressed run replays the same sessions the real-time 12-agent run
+   got through, so its `--limit` is that run's session count. The last run
+   turns on vLLM's CPU offload, to check the simulator.
+
+5. **The tier simulation** runs on any machine with the results:
+
+   ```sh
+   kvscope simulate results/h100-tb01-c12/run-60.jsonl \
+     --prefill results/calibrate-*/prefill.csv \
+     --tier cpu-16:16:25:25 --tier cpu-64:64:25:25 --tier ssd-5:2000:5:3
+   ```
+
+**What to expect.** Runs replay real time against a live server, so a
+rerun won't match to the token: request counts and shares move a little
+with scheduling. The shape should hold: no tool-pause loss at 4 agents,
+a large one at 12 and more at 20, and most of it hidden by compression.
+Stop the pod between sessions; a stopped pod keeps `/workspace`.

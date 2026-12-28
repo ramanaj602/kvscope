@@ -34,7 +34,12 @@ The run's engine events stay exactly as they happened. On top of them:
    recorded events already show that store. So the simulation needs no
    model of the GPU cache, and with an empty tier it reproduces
    `kvscope analyze` exactly (a test checks this).
-4. **When the tier is full, it evicts by policy.** `lru` drops the least
+4. **Writes happen on eviction, or with `--write-through` on store.** By
+   default a block is written to the tier when the GPU evicts it, so the
+   tier holds only what the GPU has lost. vLLM's own CPU offload writes each
+   block when it is first stored, so the tier also holds blocks still on
+   the GPU; `--write-through` models that.
+5. **When the tier is full, it evicts by policy.** `lru` drops the least
    recently used block. `pause-aware` drops blocks last used by sessions
    that are running first, and keeps blocks of sessions that are paused
    right now (in a tool call or waiting on their user) until nothing else
@@ -51,6 +56,15 @@ Each tier and policy is simulated in the same pass over the trace.
 | TTFT p50, p95 | For the requests that read from the tier: read time minus prefill time saved, so negative is faster. p95 is the slowest 5% of them. |
 | p50 prefetch | The same, if the read happened during the pause, before the request arrived. |
 | TB/day | Bytes written to the tier, scaled to a day at this run's rate: what an SSD's endurance rating has to cover. |
+
+## Writing on eviction against writing through
+
+With room to spare the two give the same savings: everything that comes
+back is in the tier either way. With a small tier they don't. On
+`h100-tb01-c12`, a 16 GB CPU tier with LRU eviction saves 77% of prefill
+time when written on eviction, and 40% when written through, because the
+write-through tier spends its space on blocks the GPU still holds. At
+64 GB both save 81%.
 
 ## What it leaves out
 

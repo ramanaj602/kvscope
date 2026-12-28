@@ -204,6 +204,10 @@ enum Cmd {
         /// KV-cache bytes per token (the default is Qwen3-8B's).
         #[arg(long, default_value_t = simulate::QWEN3_8B_KV_BYTES_PER_TOKEN)]
         kv_bytes_per_token: u64,
+        /// Write blocks to the tier when the GPU stores them, as vLLM's CPU
+        /// offload does, instead of when the GPU evicts them.
+        #[arg(long)]
+        write_through: bool,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -417,6 +421,7 @@ async fn main() -> Result<()> {
             prefill,
             prefill_tps,
             kv_bytes_per_token,
+            write_through,
             json,
         } => {
             let prefill = match prefill {
@@ -428,6 +433,7 @@ async fn main() -> Result<()> {
                 policies,
                 kv_bytes_per_token,
                 prefill,
+                write_through,
             };
             let sim = simulate::simulate(open(&trace)?, &cfg)?;
             if json {

@@ -223,6 +223,12 @@ The gap is widest on Claude Code sessions, whose user waits are long: LRU
 drops a waiting session's blocks before it returns. A small tier also
 writes far more (7–15 TB/day against 1.5), because blocks churn through it.
 
+**How the tier is filled matters as much as its policy when it is small.**
+vLLM's own CPU offload writes every block when it is made, not when the
+GPU drops it, so a small tier fills with blocks the GPU still holds. On
+`h100-tb01-c12` with 16 GB and LRU, that saves 40% of prefill time against
+77% when only evicted blocks are written. With 64 GB both save 81%.
+
 **SSD speed decides latency, not savings.** Every tier with room saves the
 same prefill time; the read speed decides whether a resumed request starts
 sooner or later.

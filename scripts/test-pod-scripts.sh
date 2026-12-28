@@ -101,4 +101,25 @@ cal=$(ls -d "$work"/results/calibrate-*)
 grep -q "^write: .*copied" "$cal/disk.txt" || { cat "$cal/disk.txt"; exit 1; }
 grep -q "^read" "$cal/disk.txt" || { cat "$cal/disk.txt"; exit 1; }
 
+# The offload check: vLLM's counters before and after, and the simulator's
+# estimate for the same run. The fake ignores the offload setting, so it
+# reads nothing back from CPU; this checks the plumbing.
+OFFLOAD_GB=1 FAKE_VLLM_BLOCKS=60 "$repo/scripts/pod-run.sh" run off --concurrency 4 \
+  --pause-scale 0.01 >"$work/off.out" 2>&1 || { cat "$work/off.out"; exit 1; }
+off="$work/results/off"
+grep -q "cpu offload: 1 GB" "$off/meta.txt" || { cat "$off/meta.txt"; exit 1; }
+grep -q "cached tokens from device" "$off/vllm-counts.txt" || { cat "$off/vllm-counts.txt"; exit 1; }
+grep -q "^no tier: " "$off/simulate.txt" || { cat "$off/simulate.txt"; exit 1; }
+grep -q "^cpu  *lru " "$off/simulate.txt" || { cat "$off/simulate.txt"; exit 1; }
+# vLLM counted the same prompt tokens as the harness sent.
+python3 - "$off" <<'EOF'
+import json, re, sys
+d = sys.argv[1]
+counts = open(f"{d}/vllm-counts.txt").read()
+prompt = int(re.search(r"prompt tokens\s+([\d,]+)", counts).group(1).replace(",", ""))
+sim = json.load(open(f"{d}/simulate.json"))
+assert prompt == sim["baseline"]["prompt_tokens"], (prompt, sim["baseline"]["prompt_tokens"])
+print(f"offload check plumbing: {prompt} prompt tokens in both")
+EOF
+
 echo "pod scripts OK"

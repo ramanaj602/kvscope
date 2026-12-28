@@ -4,7 +4,8 @@
 
 It speaks just enough of vLLM to run the whole kvscope chain:
 
-- HTTP on --host/--port: GET /health, and POST /v1/completions with token-id
+- HTTP on --host/--port: GET /health, GET /metrics (prompt and prefix-cache
+  hit counters), and POST /v1/completions with token-id
   prompts, streamed as server-sent events.
 - KV-cache events on the --kv-events-config endpoints, in vLLM's format:
   ZMQ PUB frames [topic, 8-byte big-endian seq, MessagePack EventBatch], and
@@ -41,6 +42,9 @@ class Cache:
         self.capacity = capacity
         self.blocks = collections.OrderedDict()  # hash -> None, oldest first
         self.lock = threading.Lock()
+        # Counters for /metrics, as vLLM names them.
+        self.prompt_tokens = 0
+        self.hit_tokens = 0
 
     def prefill(self, tokens):
         """Return the KV events for one prompt's prefill."""
@@ -57,6 +61,8 @@ class Cache:
                 self.blocks.move_to_end(hashes[hit])
                 hit += 1
             new = hashes[hit:]
+            self.prompt_tokens += len(tokens)
+            self.hit_tokens += hit * BLOCK
             # Make room, never evicting this prompt's own blocks.
             keep = set(hashes)
             removed = []
@@ -142,6 +148,22 @@ def handler(cache, publisher, model):
                 self.send_response(200)
                 self.send_header("content-length", "0")
                 self.end_headers()
+            elif self.path == "/metrics":
+                # The counters pod-run.sh reads, in the Prometheus text format.
+                with cache.lock:
+                    p, h = cache.prompt_tokens, cache.hit_tokens
+                labels = f'model_name="{model}",engine="0"'
+                body = (
+                    f"vllm:prompt_tokens_total{{{labels}}} {p}\n"
+                    f"vllm:prefix_cache_hits_total{{{labels}}} {h}\n"
+                    f'vllm:prompt_tokens_cached_by_source_total{{{labels},source="device"}} {h}\n'
+                    f'vllm:prompt_tokens_cached_by_source_total{{{labels},source="host"}} 0\n'
+                ).encode()
+                self.send_response(200)
+                self.send_header("content-type", "text/plain; version=0.0.4")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             else:
                 self.send_error(404)
 

@@ -12,6 +12,11 @@
 //! recomputes less serves other requests sooner, which this replay of fixed
 //! timestamps can't show. A real run with an offload tier checks that.
 //!
+//! By default a block is written to the tier when the GPU evicts it. With
+//! `write_through`, it is written when the GPU stores it, as vLLM's own
+//! CPU offload does; the tier then also holds blocks still on the GPU, and
+//! writes more.
+//!
 //! The tier is per replica (each machine's own memory or disk), holds whole
 //! blocks, and evicts by one of two policies:
 //!
@@ -326,6 +331,9 @@ pub struct SimConfig {
     pub policies: Vec<Policy>,
     pub kv_bytes_per_token: u64,
     pub prefill: PrefillCurve,
+    /// Write each block to the tier when the GPU stores it, not when the
+    /// GPU evicts it.
+    pub write_through: bool,
 }
 
 /// The result of one simulation pass.
@@ -333,6 +341,7 @@ pub struct SimConfig {
 pub struct Simulation {
     pub duration_s: f64,
     pub block_tokens: u32,
+    pub write_through: bool,
     pub baseline: Outcome,
     pub outcomes: Vec<Outcome>,
 }
@@ -341,8 +350,33 @@ struct Run {
     spec: TierSpec,
     out: Outcome,
     tiers: HashMap<ReplicaId, Tier>,
-    capacity_blocks: usize,
     policy: Policy,
+}
+
+impl Run {
+    /// Write `blocks` to `replica`'s tier, counting the bytes of new ones.
+    fn write(
+        &mut self,
+        replica: ReplicaId,
+        blocks: &[BlockHash],
+        block_bytes: u64,
+        owner: &HashMap<BlockHash, SessionId>,
+        paused: &HashSet<SessionId>,
+    ) {
+        let cap =
+            usize::try_from(self.spec.capacity_bytes / block_bytes.max(1)).unwrap_or(usize::MAX);
+        let policy = self.policy;
+        let tier = self
+            .tiers
+            .entry(replica)
+            .or_insert_with(|| Tier::new(cap, policy));
+        for &b in blocks {
+            let s = owner.get(&b).copied().unwrap_or(SessionId::MAX);
+            if tier.put(b, s, paused) {
+                self.out.bytes_written += block_bytes;
+            }
+        }
+    }
 }
 
 /// Replay `input` once, against every tier and policy at the same time.
@@ -363,7 +397,6 @@ pub fn simulate(input: impl BufRead, cfg: &SimConfig) -> Result<Simulation> {
                     ..Outcome::default()
                 },
                 tiers: HashMap::new(),
-                capacity_blocks: 0,
                 policy,
             });
         }
@@ -382,29 +415,28 @@ pub fn simulate(input: impl BufRead, cfg: &SimConfig) -> Result<Simulation> {
             Event::BlockRemoved {
                 replica, blocks, ..
             } => {
-                // Only blocks the replica really held are evictions.
-                let evicted: Vec<BlockHash> = blocks
-                    .iter()
-                    .copied()
-                    .filter(|&b| classifier.holds(*replica, b))
-                    .collect();
-                for run in &mut runs {
-                    let bt = block_tokens.unwrap_or(16);
-                    let block_bytes = cfg.kv_bytes_per_token * u64::from(bt);
-                    let cap = run.capacity_blocks.max(
-                        usize::try_from(run.spec.capacity_bytes / block_bytes.max(1))
-                            .unwrap_or(usize::MAX),
-                    );
-                    run.capacity_blocks = cap;
-                    let tier = run
-                        .tiers
-                        .entry(*replica)
-                        .or_insert_with(|| Tier::new(cap, run.policy));
-                    for &b in &evicted {
-                        let s = owner.get(&b).copied().unwrap_or(SessionId::MAX);
-                        if tier.put(b, s, &paused) {
-                            run.out.bytes_written += block_bytes;
-                        }
+                if !cfg.write_through {
+                    // Only blocks the replica really held are evictions.
+                    let evicted: Vec<BlockHash> = blocks
+                        .iter()
+                        .copied()
+                        .filter(|&b| classifier.holds(*replica, b))
+                        .collect();
+                    let block_bytes =
+                        cfg.kv_bytes_per_token * u64::from(block_tokens.unwrap_or(16));
+                    for run in &mut runs {
+                        run.write(*replica, &evicted, block_bytes, &owner, &paused);
+                    }
+                }
+            }
+            Event::BlockStored {
+                replica, blocks, ..
+            } => {
+                if cfg.write_through {
+                    let block_bytes =
+                        cfg.kv_bytes_per_token * u64::from(block_tokens.unwrap_or(16));
+                    for run in &mut runs {
+                        run.write(*replica, blocks, block_bytes, &owner, &paused);
                     }
                 }
             }
@@ -496,7 +528,6 @@ pub fn simulate(input: impl BufRead, cfg: &SimConfig) -> Result<Simulation> {
                     owner.insert(b, *session);
                 }
             }
-            Event::BlockStored { .. } => {}
         }
         classifier
             .observe(&e)
@@ -506,6 +537,7 @@ pub fn simulate(input: impl BufRead, cfg: &SimConfig) -> Result<Simulation> {
     Ok(Simulation {
         duration_s: last_t.saturating_sub(first_t.unwrap_or(0)) as f64 / 1e6,
         block_tokens: block_tokens.unwrap_or(0),
+        write_through: cfg.write_through,
         baseline,
         outcomes: runs.into_iter().map(|r| r.out).collect(),
     })
@@ -545,8 +577,16 @@ pub fn render(sim: &Simulation) -> String {
     let prompt = b.prompt_tokens as f64;
     let _ = writeln!(
         s,
-        "run: {:.0} s, {} requests, {} prompt tokens, {}-token blocks",
-        sim.duration_s, b.requests, b.prompt_tokens, sim.block_tokens
+        "run: {:.0} s, {} requests, {} prompt tokens, {}-token blocks; tier written on {}",
+        sim.duration_s,
+        b.requests,
+        b.prompt_tokens,
+        sim.block_tokens,
+        if sim.write_through {
+            "store (write-through)"
+        } else {
+            "eviction"
+        }
     );
     let _ = writeln!(
         s,

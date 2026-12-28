@@ -22,6 +22,7 @@ fn cfg(tiers: Vec<TierSpec>, policies: Vec<Policy>) -> SimConfig {
         policies,
         kv_bytes_per_token: 1,
         prefill: PrefillCurve::flat(16.0), // one block per second
+        write_through: false,
     }
 }
 
@@ -151,4 +152,17 @@ fn tiers_and_prefill_curves_parse() {
     assert_eq!(p.speed(500), 200.0); // median at 1000, flat below
     assert_eq!(p.speed(2000), 300.0); // halfway to 3000's 400
     assert_eq!(p.speed(9000), 400.0);
+}
+
+#[test]
+fn write_through_writes_on_store_and_reads_the_same() {
+    let mut c = cfg(vec![tier("cpu", 100)], vec![Policy::Lru]);
+    c.write_through = true;
+    let sim = simulate(Cursor::new(tool_pause_trace()), &c).unwrap();
+    let o = &sim.outcomes[0];
+    // Blocks 1-3 written when first stored, block 4 when stored later; the
+    // re-store of 1-3 writes nothing new, and the eviction writes nothing.
+    assert_eq!(o.bytes_written, 64);
+    assert_eq!(o.loaded[Cause::ToolPause.index()], 48);
+    assert_eq!(o.bytes_read, 48);
 }
