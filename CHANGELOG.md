@@ -60,4 +60,5 @@ each number can be recomputed with `kvscope merge` and `kvscope analyze`.
 ### Thanks
 
 Kevin Zimmerman ran kvscope on a real two-replica vLLM setup, found the
-hybrid-model and sticky-routing bugs, and measured the routing results.
+sticky-routing bug and the hybrid-model mismatch (#19), and measured the
+routing results.
