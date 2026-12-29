@@ -1,6 +1,7 @@
 # Results
 
-Runs from December 24–28, 2026: five on an L40S and eight on H100 NVLs.
+Runs from December 24–28, 2026: five on an L40S and eight on H100 NVLs, plus
+two routing runs by Kevin Zimmerman on a desktop GPU.
 
 All runs replay real coding-agent sessions against vLLM 0.35.0 serving
 Qwen3-8B (bf16, prefix caching on, YaRN to a 131,072-token context), and
@@ -51,6 +52,10 @@ and the reports) are kept and can be re-analyzed.
   (64 GB), the same 12-agent workload served 16% more prompt tokens in two
   hours, and vLLM read 23% of all prompt tokens back from CPU memory instead
   of recomputing them.
+- **Routing by cache matters.** On two replicas, sending requests to a
+  random replica instead of keeping each session on one cost about 8 points
+  of hit rate by vLLM's own numbers. On that setup, a hybrid model, kvscope's
+  hit rates don't yet match vLLM's ([routing](#routing-across-replicas)).
 - **The go/no-go gate is passed, on TraceBench.** Tool pauses are 34–37% of
   recompute there under pressure, against a 15% threshold. On Claude Code
   sessions they are below it (6–14%), with user waits adding 9–36%.
@@ -179,6 +184,49 @@ Caveats for these runs:
 - **`cc-c4` on the L40S had 8 failed requests,** all at a 600 s client
   timeout that was raised to 1,800 s afterwards. The H100 runs had none.
 - `h100-cc-c4` ran for 2 hours; the others for 3.
+
+## Routing across replicas
+
+Kevin Zimmerman ran kvscope on two vLLM replicas sharing one RTX 5060 Ti
+(16 GB), serving Qwen3.5-0.8B, a hybrid model (Mamba layers plus attention)
+with 576-token cache blocks. Four TraceBench agents, window 1, one hour,
+`--max-model-len 32768`, with both replicas' caches pinned to the same size
+(217,956 tokens). `--routing sticky` keeps each session on one replica;
+`--routing random` sends each request to a random replica, like a load
+balancer that ignores the cache.
+
+**A cache-unaware load balancer loses a lot, by every measure.** By vLLM's
+own logged hit rates, random routing costs about 8 points (90.6% and 89.0%
+on the two replicas with sticky routing, 83.3% and 80.5% with random). By
+kvscope's count it costs about 25:
+
+| Share of prompt tokens | Sticky | Random |
+|---|---|---|
+| Cache hits | 86.5% | 61.9% |
+| Recomputed | 13.5% | 38.1% |
+| `wrong_replica` | 2.1% | 14.5% |
+| `capacity` | 4.7% | 12.9% |
+| `tool_pause` | 0.3% | 4.3% |
+| `cold` | 6.4% | 6.4% |
+
+**On this hybrid model kvscope's hit rates do not yet match vLLM's**: 3–4
+points low with sticky routing and about 20 points low with random. On the
+standard attention model used everywhere else on this page they match. The
+cause isn't known yet; [issue #19](https://github.com/ramanaj602/kvscope/issues/19)
+lists the candidates and the per-request check that will settle it. Until
+then, treat the kvscope column above as showing where the loss comes from,
+not its exact size.
+
+Sticky routing's 2.1% `wrong_replica` is real: TraceBench sessions share
+prefixes, so a block a session needs can be cached on the other replica
+even though the session itself never moves. Routing by cached content, as
+llm-d does, rather than by session, would catch it.
+
+Before December 28, sticky routing hashed session ids in a way that put
+runs of four consecutive sessions on the same replica; Kevin found it on an
+earlier run of this setup. These numbers are with the fix. The 32k context
+limit cut about 47% of the window's prompt tokens, and this is a small model
+on one consumer GPU: a routing result, not a density one.
 
 ## The queue
 
