@@ -45,6 +45,7 @@ tokens.
 
 ### Known limits
 
+- vLLM only: SGLang, TensorRT-LLM and other engines aren't supported yet.
 - Validated on standard attention models with one GPU per engine. On a
   hybrid model with two replicas, kvscope's hit rates are below vLLM's
   ([#19](https://github.com/ramanaj602/kvscope/issues/19)).

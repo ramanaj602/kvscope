@@ -37,6 +37,9 @@ with pauses shrunk 50-fold hid about 95% of that. A real run with vLLM's
 64 GB CPU offload served 16% more tokens in the same time. The runs are in
 [Results](docs/results.md).
 
+**Engines:** vLLM only. kvscope reads vLLM's KV-cache events; SGLang,
+TensorRT-LLM and other engines aren't supported yet.
+
 **What v0.1 is validated on:** vLLM 0.35 with standard attention models
 (Qwen3-8B), one GPU per engine, replaying public agent traces. Not yet:
 hybrid models such as Qwen3.5, where kvscope's hit rates don't yet match
