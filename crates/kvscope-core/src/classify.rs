@@ -39,6 +39,12 @@ impl RequestReport {
     pub fn computed_for(&self, c: Cause) -> u64 {
         self.computed[c.index()]
     }
+
+    /// Computed tokens that were cached before and had to be computed
+    /// again: every cause but `cold`, whose tokens are new.
+    pub fn recomputed_tokens(&self) -> u64 {
+        self.computed_tokens() - self.computed[Cause::Cold.index()]
+    }
 }
 
 /// Totals over many requests.
@@ -63,6 +69,12 @@ impl Summary {
 
     pub fn computed_tokens(&self) -> u64 {
         self.computed.iter().sum()
+    }
+
+    /// Computed tokens that were cached before and had to be computed
+    /// again: every cause but `cold` (see [`RequestReport::recomputed_tokens`]).
+    pub fn recomputed_tokens(&self) -> u64 {
+        self.computed_tokens() - self.computed[Cause::Cold.index()]
     }
 }
 
