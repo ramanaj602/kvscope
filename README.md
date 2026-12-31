@@ -9,7 +9,8 @@ right before the agent comes back for it, and the whole prefix is computed
 again. kvscope measures how often that happens, and why.
 
 It reads vLLM's KV-cache events and an agent harness's pause events, and
-labels every recomputed prefill token with one cause:
+labels every computed prefill token with one cause, separating new tokens
+(`cold`) from ones that were cached once and lost (the rest):
 
 | Cause | Meaning |
 |---|---|
@@ -29,8 +30,9 @@ covers Continuum, KVFlow, TripleKV, NVIDIA Dynamo, llm-d and others.
 
 On an H100 with Qwen3-8B, kvscope's hit rates match vLLM's own counters
 (within 0.6% on the run where both were recorded). Packing agents onto the
-GPU threw away most of the work: with 4 agents 5% of prompt tokens were
-recomputed, with 12 agents 50%, and with 20 agents 92%. The largest loss was
+GPU threw away most of the work: with 4 agents almost nothing was
+recomputed, but with 12 agents 44% of prompt tokens were (work already done
+once and lost) and with 20 agents 85%. The largest loss was
 blocks evicted while requests waited in vLLM's queue; tool pauses cost 18%
 of prompt work at 12 agents and 31% at 20, and replaying the same sessions
 with pauses shrunk 50-fold hid about 95% of that. A real run with vLLM's

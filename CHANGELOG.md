@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `kvscope analyze` reports **recomputed** tokens (computed minus `cold`:
+  tokens that were cached once and lost) beside computed ones.
+- Results and README: the figures called "recomputed" counted all computed
+  tokens, including new ones. Both are now shown. With 4 agents on the H100,
+  0.1% of prompt tokens were recomputed, not 5%; with 12, 44% (not 50%);
+  with 20, 85% (not 92%). No cause figure changes.
+
 ## 0.1.0 (December 29, 2026)
 
 The first release: a tool that labels why vLLM recomputed prefill tokens,

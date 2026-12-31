@@ -22,6 +22,17 @@ and the reports) are kept and can be re-analyzed.
 > request waited in vLLM's queue. The tier simulation figures were also
 > recomputed, after fixing a block-size error in them.
 
+> **Correction, December 31.** Until now this page called every computed
+> prompt token "recomputed". That included `cold` tokens: new content the
+> model sees for the first time, which has to be computed whatever the cache
+> does. The tables now show both: **computed** (everything the GPU had to
+> prefill, as before) and **recomputed** (computed minus `cold`: tokens that
+> were cached once and lost). The causes were always separate, so no cause
+> figure changes. The headline does at light load: with 4 TraceBench agents
+> on the H100, the 4.6% computed was almost all new tokens, and only 0.1%
+> was recomputed. A session that pauses and never returns adds nothing to
+> either figure: tokens are counted only when a request needs them.
+
 ## Summary
 
 - **kvscope now matches vLLM's own numbers.** On the run where vLLM's exact
@@ -29,10 +40,11 @@ and the reports) are kept and can be re-analyzed.
   vLLM's (29,834,944 against 29,999,296). On seven more runs its hit rate is
   within one point of the one vLLM logs.
 - **Packing agents onto a GPU throws away most of the work.** On an H100
-  with 4 TraceBench agents, 95% of prompt tokens came from the cache. With
-  12 agents it was 50%; with 20, **8%**: the GPU recomputed 92% of
-  everything it was sent. Twelve real Claude Code sessions did the same:
-  95% recomputed.
+  with 4 TraceBench agents, 95% of prompt tokens came from the cache and
+  the rest were new: almost nothing (0.1%) was recomputed. With 12 agents,
+  44% of prompt tokens were recomputed, work the GPU had already done and
+  lost; with 20, **85%**. Twelve real Claude Code sessions did the same:
+  87% recomputed.
 - **The biggest single loss is the queue.** A request waiting for vLLM to
   admit it doesn't protect its cached blocks, so other agents' work evicts
   them just before they are needed. At 12 agents this cost 26% of all
@@ -46,7 +58,7 @@ and the reports) are kept and can be re-analyzed.
 - **Compressed time hides the pause loss and inflates the queue loss.**
   Replaying the same sessions with pauses divided by 50, as TraceBench's own
   benchmark does, cut the tool-pause loss from 18.3% to 1.0% of prompt
-  tokens, and raised total recompute from 50% to 75%, almost all of it in
+  tokens, and raised recompute from 44% to 70% of prompt tokens, almost all of it in
   the queue: a different problem from the one real agents have.
 - **A CPU offload tier helped in a real run.** With vLLM's CPU offload on
   (64 GB), the same 12-agent workload served 16% more prompt tokens in two
@@ -57,7 +69,8 @@ and the reports) are kept and can be re-analyzed.
   of hit rate by vLLM's own numbers. On that setup, a hybrid model, kvscope's
   hit rates don't yet match vLLM's ([routing](#routing-across-replicas)).
 - **The go/no-go gate is passed, on TraceBench.** Tool pauses are 34–37% of
-  recompute there under pressure, against a 15% threshold. On Claude Code
+  computed tokens there under pressure (36–41% of recomputed ones), against
+  a 15% threshold. On Claude Code
   sessions they are below it (6–14%), with user waits adding 9–36%.
 
 ## The hardware
@@ -123,18 +136,20 @@ Neither applies to the offload run's exact counters.
 Window 1 of [TraceBench](https://particle.ai/blog/tracebench-agentic), real
 pause lengths unless marked. Two-hour runs; the compressed runs replay the
 same sessions to the end. Its tool gaps have a median of 2.6 s, p95 55 s and
-p99 235 s. Losses are shares of all prompt tokens; `queued` is the part of
+p99 235 s. Losses are shares of all prompt tokens. Computed is everything
+the GPU prefilled; recomputed is computed minus `cold`, the tokens it had
+cached once and lost. `queued` is the part of
 `capacity` lost while requests waited in vLLM's queue (see below).
 
-| Run | GPU | Agents | Pauses | Requests | Cache hits | Recomputed | `tool_pause` | `capacity` (queued) | `cold` | TTFT p50 / p95 |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `tb01-c2` | L40S | 2 | real | 379 | 91.5% | 8.5% | 1.2% | 1.3% (1.0%) | 6.0% | 0.4 s / 9.9 s |
-| `tb01-c4` | L40S | 4 | real | 446 | 57.8% | 42.2% | 12.0% | 24.2% (24.0%) | 6.0% | 1.4 s / 109 s |
-| `tb01-c4-x50b` | L40S | 4 | ÷50 | 489 | 42.6% | 57.4% | 0.9% | 51.3% (51.0%) | 5.3% | 18 s / 135 s |
-| `h100-tb01-c4` | H100 | 4 | real | 858 | 95.4% | 4.6% | 0.0% | 0.1% (0.0%) | 4.6% | 0.2 s / 1.3 s |
-| `h100-tb01-c12` | H100 | 12 | real | 1,040 | 50.2% | 49.8% | 18.3% | 26.0% (26.0%) | 5.5% | 1.3 s / 91 s |
-| `h100-tb01-c12-x50` | H100 | 12 | ÷50 | 1,220 | 25.2% | 74.8% | 1.0% | 69.2% (69.1%) | 4.5% | 41 s / 135 s |
-| `h100-tb01-c20` | H100 | 20 | real | 932 | 8.4% | 91.6% | 30.8% | 54.0% (53.8%) | 6.8% | 64 s / 173 s |
+| Run | GPU | Agents | Pauses | Requests | Cache hits | Computed | Recomputed | `tool_pause` | `capacity` (queued) | `cold` | TTFT p50 / p95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `tb01-c2` | L40S | 2 | real | 379 | 91.5% | 8.5% | 2.5% | 1.2% | 1.3% (1.0%) | 6.0% | 0.4 s / 9.9 s |
+| `tb01-c4` | L40S | 4 | real | 446 | 57.8% | 42.2% | 36.2% | 12.0% | 24.2% (24.0%) | 6.0% | 1.4 s / 109 s |
+| `tb01-c4-x50b` | L40S | 4 | ÷50 | 489 | 42.6% | 57.4% | 52.2% | 0.9% | 51.3% (51.0%) | 5.3% | 18 s / 135 s |
+| `h100-tb01-c4` | H100 | 4 | real | 858 | 95.4% | 4.6% | 0.1% | 0.0% | 0.1% (0.0%) | 4.6% | 0.2 s / 1.3 s |
+| `h100-tb01-c12` | H100 | 12 | real | 1,040 | 50.2% | 49.8% | 44.3% | 18.3% | 26.0% (26.0%) | 5.5% | 1.3 s / 91 s |
+| `h100-tb01-c12-x50` | H100 | 12 | ÷50 | 1,220 | 25.2% | 74.8% | 70.2% | 1.0% | 69.2% (69.1%) | 4.5% | 41 s / 135 s |
+| `h100-tb01-c20` | H100 | 20 | real | 932 | 8.4% | 91.6% | 84.8% | 30.8% | 54.0% (53.8%) | 6.8% | 64 s / 173 s |
 
 [TripleKV](https://arxiv.org/abs/2611.25112), on different agent
 benchmarks and also on one H100 NVL with up to 20 agents, likewise finds
@@ -153,15 +168,15 @@ recorded Claude Code sessions. Gaps longer than 30 minutes are capped
 and 14.5% of them are 60 s or longer. Shares of all prompt tokens, at the
 default 60 s user-wait cutoff.
 
-| Run | GPU | Agents | Requests | Cache hits | Recomputed | `tool_pause` | `user_wait` | `capacity` (queued) | `cold` | TTFT p50 / p95 |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `cc-c2` | L40S | 2 | 116 | 73.5% | 26.5% | 2.1% | 9.3% | 8.9% (8.9%) | 6.1% | 1.3 s / 199 s |
-| `cc-c4` | L40S | 4 | 154 | 11.1% | 88.9% | 7.2% | 15.5% | 58.0% (57.6%) | 8.3% | 148 s / 451 s |
-| `h100-cc-c4` | H100 | 4 | 387 | 86.6% | 13.4% | 1.5% | 4.6% | 0.8% (0.2%) | 6.5% | 0.3 s / 11 s |
-| `h100-cc-c12` | H100 | 12 | 631 | 5.0% | 95.0% | 7.3% | 10.4% | 69.7% (68.8%) | 7.6% | 115 s / 319 s |
+| Run | GPU | Agents | Requests | Cache hits | Computed | Recomputed | `tool_pause` | `user_wait` | `capacity` (queued) | `cold` | TTFT p50 / p95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `cc-c2` | L40S | 2 | 116 | 73.5% | 26.5% | 20.3% | 2.1% | 9.3% | 8.9% (8.9%) | 6.1% | 1.3 s / 199 s |
+| `cc-c4` | L40S | 4 | 154 | 11.1% | 88.9% | 80.7% | 7.2% | 15.5% | 58.0% (57.6%) | 8.3% | 148 s / 451 s |
+| `h100-cc-c4` | H100 | 4 | 387 | 86.6% | 13.4% | 6.9% | 1.5% | 4.6% | 0.8% (0.2%) | 6.5% | 0.3 s / 11 s |
+| `h100-cc-c12` | H100 | 12 | 631 | 5.0% | 95.0% | 87.4% | 7.3% | 10.4% | 69.7% (68.8%) | 7.6% | 115 s / 319 s |
 
 cc-traces doesn't say which gaps were tool calls, so the split between the
-two depends on the cutoff; their sum doesn't. As shares of recomputed
+two depends on the cutoff; their sum doesn't. As shares of computed
 tokens:
 
 | Run, tool / user | 30 s | 60 s | 120 s |
@@ -203,7 +218,8 @@ kvscope's count it costs about 25:
 | Share of prompt tokens | Sticky | Random |
 |---|---|---|
 | Cache hits | 86.5% | 61.9% |
-| Recomputed | 13.5% | 38.1% |
+| Computed | 13.5% | 38.1% |
+| Recomputed (computed minus `cold`) | 7.1% | 31.7% |
 | `wrong_replica` | 2.1% | 14.5% |
 | `capacity` | 4.7% | 12.9% |
 | `tool_pause` | 0.3% | 4.3% |
@@ -257,8 +273,10 @@ engine, with `--pause-scale 1` and `--pause-scale 0.02`:
 |---|---|---|
 | `tool_pause`, real time | 12.0% | 18.3% |
 | `tool_pause`, ÷50 | 0.9% | 1.0% |
-| Recomputed in all, real time | 42.2% | 49.8% |
-| Recomputed in all, ÷50 | 57.4% | 74.8% |
+| Computed in all, real time | 42.2% | 49.8% |
+| Computed in all, ÷50 | 57.4% | 74.8% |
+| Recomputed (computed minus `cold`), real time | 36.2% | 44.3% |
+| Recomputed, ÷50 | 52.2% | 70.2% |
 | TTFT p50, real time / ÷50 | 1.4 s / 18 s | 1.3 s / 41 s |
 
 Compression hides 92–95% of the pause loss, and replaces it with a larger
@@ -285,10 +303,16 @@ prefix the GPU has lost.
 | Prompt tokens served | 54.9M | 63.5M (+16%) |
 | From the GPU cache | 50.2% (kvscope) | 47.3% (vLLM) |
 | Read back from CPU | – | 22.8% (vLLM) |
-| Recomputed | 49.8% | 29.9% (vLLM) |
+| Computed | 49.8% | 29.9% (vLLM) |
+| Recomputed (computed minus `cold`) | 44.3% | about 24.8% |
 
-The tier turned about 40% of what would have been recomputed into reads
-from CPU memory, and the GPU served 16% more prompt tokens in the same time.
+The tier turned about 40% of the computed tokens, and about 44% of the
+recomputed ones, into reads from CPU memory, and the GPU served 16% more
+prompt tokens in the same time. New tokens can't come from a tier, so the
+recomputed share is the one a tier can reduce. With offload on, the
+recomputed figure is vLLM's computed share minus kvscope's `cold` share
+(5.1%): kvscope can't tell a block read back from CPU from one computed
+again, since both appear as new blocks on the GPU.
 
 ## The go/no-go gate
 
@@ -299,13 +323,20 @@ on both workloads, that line of work stops, and these results are published
 as they are. `user_wait` is reported alongside, since it points to a
 different fix.
 
-**Status: passed, on TraceBench.** There `tool_pause` is 28.5% of recompute
+**Status: passed, on TraceBench.** There `tool_pause` is 28.5% of computed tokens
 (L40S, 4 agents), 36.7% (H100, 12 agents) and 33.6% (H100, 20 agents), and
 0% when the cache isn't under pressure. On cc-traces it is below the
 threshold: 5.6–10.0% at 12 sessions and 8.9–13.6% at 4 on the H100,
 depending on the user-wait cutoff, with `user_wait` a further 8.5–36.3%.
 Before the correction above, the queued losses were counted as hits, which
 made `tool_pause` a much larger share (66–82% on TraceBench).
+
+The gate was set on computed tokens before the runs, and stays that way
+here. As a share of recomputed tokens, the waste a cache could save,
+`tool_pause` is larger: 33.2%, 41.2% and 36.3% on those TraceBench runs,
+and on cc-traces 6.1–10.9% at 12 sessions and 17.5–26.6% at 4. That last
+figure would clear the threshold, but at 4 sessions the H100 recomputed only
+6.9% of prompt tokens, so it is a large share of a small loss.
 
 The larger finding is the queue: at realistic density it is the biggest
 avoidable loss on both workloads.
@@ -323,14 +354,15 @@ the agents speeding up.
 With requests timed at admission, the evicted blocks include those lost in
 the queue, and a tier holds those too:
 
-| Run | Prefill time, no tier | Recomputed, no tier | 64 GB CPU | 128 GB CPU | 256 GB CPU |
+| Run | Prefill time, no tier | Computed, no tier | 64 GB CPU | 128 GB CPU | 256 GB CPU |
 |---|---|---|---|---|---|
 | `h100-tb01-c12` | 3,153 s | 49.8% | 12.3% (78% saved) | 5.7% (91%) | 5.5% (91%) |
 | `h100-tb01-c20` | 4,351 s | 91.6% | 45.0% (51%) | 14.1% (85%) | 6.8% (94%) |
 | `h100-cc-c12` | 5,632 s | 95.0% | 60.4% (35%) | 25.7% (73%) | 8.8% (92%) |
 
-Recomputed is the share of prompt tokens; in brackets, the share of prefill
-time saved. Written on eviction, LRU eviction in the tier.
+Computed is the share of prompt tokens; in brackets, the share of prefill
+time saved. At 256 GB what is left is essentially the `cold` tokens (5.5%,
+6.8% and 7.6%): the tier recovers nearly everything that was recomputed. Written on eviction, LRU eviction in the tier.
 
 **Checked against the real run, the simulator gets the shape right and the
 64 GB point wrong.** Replaying `h100-tb01-c12-cpu64` with a 64 GB tier

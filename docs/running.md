@@ -201,6 +201,9 @@ requests                   1
 prompt tokens              5
   cache hits               2   40.0% of prompt
   computed                 3   60.0% of prompt
+    new (cold)             1   20.0% of prompt (never cached: first time seen)
+    recomputed             2   40.0% of prompt (cached before, then lost)
+  by cause:
     cold                   1   33.3% of computed
       of which tail        1   33.3% of computed (partial last blocks; never cached)
     wrong_replica          0    0.0% of computed
@@ -211,6 +214,11 @@ prompt tokens              5
 session     requests    hit tokens  cold  wrong_replica  tool_pause  user_wait  capacity
 7                  1             2     1              0           2          0         0
 ```
+
+`recomputed` is computed minus `cold`: tokens the GPU had cached once and
+had to compute again, the part a cache, tier or routing change can save.
+Tokens are counted only when a request needs them, so a session that
+pauses and never comes back adds nothing to it.
 
 `of which tail` is the part of `cold` that is a request's partial last
 block. Engines never cache a partial block, so these tokens are computed
